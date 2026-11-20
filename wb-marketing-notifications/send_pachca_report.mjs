@@ -64,16 +64,16 @@ async function uploadFile(token, filePath) {
   };
 }
 
-async function sendMessage(token, entityType, entityId, content, files = []) {
+async function sendReport(token, chatId, content, file) {
   const payload = {
     message: {
-      entity_type: entityType,
-      entity_id: Number(entityId),
+      entity_type: "discussion",
+      entity_id: Number(chatId),
       content,
+      files: [file],
     },
     link_preview: false,
   };
-  if (files.length) payload.message.files = files;
   const data = await pachcaRequest(token, "/messages", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -82,33 +82,17 @@ async function sendMessage(token, entityType, entityId, content, files = []) {
   return data.id;
 }
 
-async function createThread(token, messageId) {
-  const data = await pachcaRequest(token, `/messages/${messageId}/thread`, { method: "POST" });
-  return data.id;
-}
-
 async function main() {
   const token = requiredEnv("PACHCA_TOKEN");
   const chatId = requiredEnv("PACHCA_CHAT_ID");
   const report = buildReport();
 
-  const files = await Promise.all([
-    uploadFile(token, report.recommendationsOut),
-    uploadFile(token, report.incompleteOut),
-    uploadFile(token, report.allContentOut),
-  ]);
-
-  const messageId = await sendMessage(token, "discussion", chatId, report.pachcaMessage, files);
-  const threadId = await createThread(token, messageId);
-  const descriptionMessageId = await sendMessage(token, "thread", threadId, report.pachcaThreadMessage);
-  const summaryMessageId = await sendMessage(token, "thread", threadId, report.pachcaMarketerSummaryMessage);
+  const file = await uploadFile(token, report.incompleteOut);
+  const messageId = await sendReport(token, chatId, report.pachcaMessage, file);
 
   console.log(JSON.stringify({
     message_id: messageId,
-    thread_id: threadId,
-    description_message_id: descriptionMessageId,
-    summary_message_id: summaryMessageId,
-    files: files.map((file) => file.name),
+    files: [file.name],
     base_articles: report.baseArticles,
     problem_rows: report.problemRows,
     recommendation_problem_rows: report.recommendationProblemRows,

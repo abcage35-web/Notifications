@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,18 +9,12 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const OUT_INCOMPLETE_MD = path.join(ROOT, "Незаполненный контент по Артикулам.md");
 const OUT_ALL_CONTENT_MD = path.join(ROOT, "Полный контент по Артикулам.md");
-const OUT_RECOMMENDATIONS_MD = path.join(ROOT, "Настройки Рекомендаций Продавца.md");
-const SELLER_RECOMMENDATIONS_SCRIPT = path.join(ROOT, "scripts", "build-seller-recommendations-suggestions.mjs");
-const SELLER_RECOMMENDATIONS_JSON = path.join(ROOT, "seller-recommendations-suggestions.json");
 const BASKET_CACHE_PATH = path.join(ROOT, ".wb-basket-cache.json");
 const INCOMPLETE_CONTENT_REPORT_TITLE = "Незаполненный контент по Артикулам";
 const INCOMPLETE_CONTENT_MESSAGE_TITLE = `${INCOMPLETE_CONTENT_REPORT_TITLE} (Ежемесячный / 20 число месяца)`;
-const MARKETER_MENTIONS = "@a.beaver @a.manokhin @a.nekrasov";
 const REPORT_TZ = "Asia/Tbilisi";
 const GENERATED_AT_TZ = "Europe/Moscow";
 const ANALYZER_URL = "https://mcp.mpvibe.ru/mcp/analyzer";
-const MARKETERS_CSV_URL =
-  "https://docs.google.com/spreadsheets/d/1STPnPgj8xSrvN-F3K96bDj_pmunCICHTjaj358pRaB4/export?format=csv&gid=1574673852";
 const DESIGNS_CSV_URL =
   "https://docs.google.com/spreadsheets/d/1SNvaHyFSHy9I1rT24dDYsbGEIid5lndcdHEMhTXLjG4/export?format=csv&gid=373432525";
 const BASKET_START = 1;
@@ -36,22 +30,6 @@ const BASKET_VOL_RANGES = [
   [8111, "36"], [8349, "37"], [8669, "38"], [9134, "39"], [9430, "40"],
   [9999, "41"],
 ];
-
-function executablePath(command) {
-  for (const dir of String(process.env.PATH || "").split(path.delimiter)) {
-    if (!dir) continue;
-    const candidate = path.join(dir, command);
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return candidate;
-    } catch {
-      // keep looking
-    }
-  }
-  return command;
-}
-
-const NPX = executablePath("npx");
 
 function readAnalyzerToken() {
   if (process.env.ABCAGE_ANALYZER_TOKEN) return process.env.ABCAGE_ANALYZER_TOKEN;
@@ -234,20 +212,6 @@ async function fetchText(url) {
   const response = await fetch(url, { redirect: "follow" });
   if (!response.ok) throw new Error(`HTTP ${response.status} for ${url}`);
   return response.text();
-}
-
-async function loadMarketers() {
-  const rows = parseCsv(await fetchText(MARKETERS_CSV_URL));
-  const marketerByArticle = new Map();
-
-  for (const row of rows.slice(1)) {
-    const article = normalizeArticle(row[1]);
-    if (!article) continue;
-    const marketer = String(row[7] || "").trim();
-    if (marketer && !marketerByArticle.has(article)) marketerByArticle.set(article, marketer);
-  }
-
-  return { marketerByArticle };
 }
 
 function normalizeCabinet(value) {
@@ -549,12 +513,6 @@ function articleLink(article) {
   return `[${article}](https://www.wildberries.ru/catalog/${article}/detail.aspx)`;
 }
 
-function fmtInt(value) {
-  const num = Number(value || 0);
-  if (!Number.isFinite(num)) return "0";
-  return String(Math.round(num));
-}
-
 function designMarkdown(links) {
   if (!links?.length) return "-";
   if (links.length === 1) return `[дизайн](${links[0]})`;
@@ -576,226 +534,55 @@ function fboStockText(baseByArticle, article) {
   return Number.isFinite(stock) ? String(Math.round(stock)) : "-";
 }
 
-function loadRecommendationDetails() {
-  execFileSync(process.execPath, [SELLER_RECOMMENDATIONS_SCRIPT], {
-    cwd: ROOT,
-    encoding: "utf8",
-    maxBuffer: 30 * 1024 * 1024,
-    stdio: ["ignore", "pipe", "inherit"],
-  });
+const CONTENT_COLUMNS = [
+  "CRM ID", "Артикул", "Дизайн", "Название товара", "Бренд", "Остаток FBO", "Категория", "Кабинет",
+  "Проблема рекомендации", "Проблема рич-контент", "Проблема видео",
+];
+const CABINET_COLUMN = CONTENT_COLUMNS.indexOf("Кабинет");
+const PROBLEM_COLUMNS = [8, 9, 10];
 
-  const payload = JSON.parse(fs.readFileSync(SELLER_RECOMMENDATIONS_JSON, "utf8"));
-  const byKey = new Map();
-  const byArticle = new Map();
-  for (const row of payload.rows || []) {
-    const article = normalizeArticle(row.article);
-    if (!article) continue;
-    const cabinet = String(row.cabinet || "-").trim() || "-";
-    const normalized = { ...row, article, cabinet };
-    byKey.set(`${cabinet}::${article}`, normalized);
-    if (!byArticle.has(article)) byArticle.set(article, normalized);
-  }
-  return { payload, byKey, byArticle };
-}
-
-function recommendedCategoriesText(categories) {
-  if (!categories?.length) return "-";
-  return categories.map((item) => valueOrDash(item.category || item)).join(", ");
-}
-
-function recommendationCandidateText(candidates) {
-  if (!candidates?.length) return "-";
-  return candidates
-    .map((candidate) => {
-      const parts = [
-        valueOrDash(candidate.category),
-        `FBO ${fmtInt(candidate.fbo)}`,
-        `30д ${fmtInt(candidate.orders30d)}`,
-      ];
-      return `${articleLink(candidate.article)} (${parts.join(", ")})`;
-    })
-    .join("<br>");
-}
-
-function buildRecommendationDetailRows({
-  rows,
-  baseByArticle,
-  cabinetByArticle,
-  cardsByArticle,
-  recommendationDetails,
-}) {
-  return rows
-    .filter((row) => problemByFlag(row.has_recommendations) === "да")
-    .map((row) => {
-      const article = row.article;
-      const cabinetFromSheet = String(cabinetByArticle.get(article) || "").trim();
-      const detail =
-        recommendationDetails.byKey.get(`${cabinetFromSheet}::${article}`) ||
-        recommendationDetails.byArticle.get(article);
-      if (detail) {
-        return [
-          valueOrDash(detail.cabinet),
-          articleLink(article),
-          valueOrDash(detail.category),
-          valueOrDash(detail.productName),
-          fmtInt(detail.fbo),
-          fmtInt(detail.planQty),
-          fmtInt(detail.orders30d),
-          recommendedCategoriesText(detail.recommendedCategories),
-          recommendationCandidateText(detail.candidates),
-          valueOrDash(detail.why),
-        ];
-      }
-
-      const card = cardsByArticle.get(article);
-      const base = baseByArticle.get(article);
-      const productName = row.product_name || card?.imt_name || card?.slug || "-";
-      const category = row.category_name || card?.subj_name || "-";
-      return [
-        valueOrDash(cabinetFromSheet),
-        articleLink(article),
-        valueOrDash(category),
-        valueOrDash(productName),
-        fboStockText(baseByArticle, article),
-        fmtInt(base?.planQty),
-        "-",
-        "-",
-        "-",
-        "Не найдено в расчете рекомендаций: проверить кабинет/категорию и наличие товаров-кандидатов с FBO > 10 внутри кабинета.",
-      ];
-    });
-}
-
-function groupProblemSummary(tableRows) {
-  const segmentByCabinet = (cabinet) => {
-    if (["Паша 1", "Стас 1"].includes(cabinet)) return "Паша 1 + Стас 1";
-    if (["Паша 2", "Стас 2"].includes(cabinet)) return "Паша 2 + Стас 2";
-    return cabinet;
-  };
-  const segmentOrder = new Map([
-    ["Паша 1 + Стас 1", 1],
-    ["Паша 2 + Стас 2", 2],
-  ]);
-  const grouped = new Map();
+function countProblems(tableRows) {
+  const totals = { recommendations: 0, rich: 0, video: 0, withoutProblems: 0 };
   for (const cells of tableRows) {
-    const marketer = cells[8] && cells[8] !== "-" ? cells[8] : "Без маркетолога";
-    const cabinet = cells[7] && cells[7] !== "-" ? cells[7] : "Без ИП";
-    const segment = segmentByCabinet(cabinet);
-    const key = `${marketer}\u0000${segment}`;
-    const current = grouped.get(key) || {
-      marketer,
-      segment,
-      recommendations: 0,
-      rich: 0,
-      video: 0,
-      totalRows: 0,
-    };
-    current.totalRows += 1;
-    if (cells[9] === "да") current.recommendations += 1;
-    if (cells[10] === "да") current.rich += 1;
-    if (cells[11] === "да") current.video += 1;
-    grouped.set(key, current);
+    const [recommendations, rich, video] = PROBLEM_COLUMNS.map((index) => cells[index] === "да");
+    totals.recommendations += Number(recommendations);
+    totals.rich += Number(rich);
+    totals.video += Number(video);
+    totals.withoutProblems += Number(!recommendations && !rich && !video);
   }
-
-  const byMarketer = new Map();
-  for (const row of grouped.values()) {
-    if (!byMarketer.has(row.marketer)) byMarketer.set(row.marketer, []);
-    byMarketer.get(row.marketer).push(row);
-  }
-
-  return [...byMarketer.entries()]
-    .map(([marketer, rows]) => ({
-      marketer,
-      rows: rows.sort((a, b) => {
-        const orderDelta = (segmentOrder.get(a.segment) || 99) - (segmentOrder.get(b.segment) || 99);
-        return orderDelta || a.segment.localeCompare(b.segment, "ru");
-      }),
-      totalProblems: rows.reduce((sum, row) => sum + row.recommendations + row.rich + row.video, 0),
-    }))
-    .sort((a, b) => a.marketer.localeCompare(b.marketer, "ru"));
+  return totals;
 }
 
 function buildPachcaMessage({ tableRows, generatedAt, stockDate, planMonth }) {
-  const grouped = groupProblemSummary(tableRows);
-  const generatedAtText = formatMskDateTime(generatedAt);
-  const totals = tableRows.reduce(
-    (acc, cells) => {
-      if (cells[9] === "да") acc.recommendations += 1;
-      if (cells[10] === "да") acc.rich += 1;
-      if (cells[11] === "да") acc.video += 1;
-      return acc;
-    },
-    { recommendations: 0, rich: 0, video: 0 },
-  );
+  const byCabinet = new Map();
+  for (const cells of tableRows) {
+    const cabinet = cells[CABINET_COLUMN] === "-" ? "Кабинет не определён" : cells[CABINET_COLUMN];
+    if (!byCabinet.has(cabinet)) byCabinet.set(cabinet, []);
+    byCabinet.get(cabinet).push(cells);
+  }
+
+  function countsText(rows) {
+    const { recommendations, rich, video } = countProblems(rows);
+    return `${rows.length} карточек · рекомендации продавца: ${recommendations} · рич-контент: ${rich} · видео: ${video}`;
+  }
 
   const lines = [
     `**${INCOMPLETE_CONTENT_MESSAGE_TITLE}**`,
-    MARKETER_MENTIONS,
     "",
-    `_Сформировано: ${generatedAtText}_`,
+    `_Сформировано: ${formatMskDateTime(generatedAt)}_`,
     `_Фильтр: план продаж за ${planMonth.slice(0, 7)} > 10 или FBO > 10 на ${stockDate}._`,
     "",
-    "**Инструкции маркетологам:**",
-    `1. Поставить задачу Ассистенту в Яндекс Трекере, передав на вход файл \`${path.basename(OUT_INCOMPLETE_MD)}\`.`,
-    "•• Выбрать ответственного за создание одной общей задачи или действовать по плану очередности ответственных.",
-    "•• При необходимости скорректировать запрос: добавить или убрать отдельные артикулы.",
-    `2. Использовать файл \`${path.basename(OUT_ALL_CONTENT_MD)}\` для соединения с отчетом \`Список товаров по Выручке ПП\`.`,
-    `3. Скорректировать рекомендации продавца по файлу \`${path.basename(OUT_RECOMMENDATIONS_MD)}\`.`,
-    `4. Проконтролировать выполнение задачи Ассистентом по файлу \`${path.basename(OUT_INCOMPLETE_MD)}\`.`,
-    "",
-    "**Сводка:**",
-    `• Всего товаров в файле: ${tableRows.length}`,
-    `• Проблема рекомендация: ${totals.recommendations}`,
-    `• Проблема рич: ${totals.rich}`,
-    `• Проблема видео: ${totals.video}`,
+    `**Всего:** ${countsText(tableRows)}`,
   ];
-
-  return lines.join("\n");
-}
-
-function buildPachcaMarketerSummaryMessage(tableRows) {
-  const grouped = groupProblemSummary(tableRows);
-  const lines = [
-    "**Сводка по маркетологам / кабинетам / ошибкам:**",
-  ];
-
-  for (const group of grouped) {
-    const visibleRows = group.rows
-      .map((row) => ({
-        ...row,
-        problemLines: [
-          ["Проблема рекомендация", row.recommendations],
-          ["Проблема рич", row.rich],
-          ["Проблема видео", row.video],
-        ].filter(([, count]) => count > 0),
-      }))
-      .filter((row) => row.problemLines.length > 0);
-    if (!visibleRows.length) continue;
-
-    const marketerTitle =
-      group.marketer === "Без маркетолога"
-        ? `Без маркетолога: ${MARKETER_MENTIONS}`
-        : group.marketer;
-    lines.push(`**${marketerTitle}**`);
-    for (const row of visibleRows) {
-      lines.push(`• **${row.segment}**`);
-      for (const [label, count] of row.problemLines) {
-        lines.push(`•• ${label}: ${count}`);
-      }
+  if (byCabinet.size) {
+    const cabinets = [...byCabinet.keys()].sort((a, b) => a.localeCompare(b, "ru"));
+    lines.push("", "**По кабинетам**");
+    for (const cabinet of cabinets) {
+      lines.push(`• **${cabinet}:** ${countsText(byCabinet.get(cabinet))}`);
     }
-    lines.push("");
+    lines.push("", "Артикулы и проблемы по каждой карточке — во вложении.");
   }
-
   return lines.join("\n");
-}
-
-function buildPachcaThreadMessage() {
-  return [
-    "**Описание файлов:**",
-    `• \`${path.basename(OUT_RECOMMENDATIONS_MD)}\`: детализация по настройке рекомендаций продавца; проблемные артикулы, подходящие категории и товары для рекомендательного блока.`,
-    `• \`${path.basename(OUT_INCOMPLETE_MD)}\`: только артикулы с незаполненным контентом по рекомендациям, рич-контенту или видео.`,
-    `• \`${path.basename(OUT_ALL_CONTENT_MD)}\`: все артикулы из базового фильтра, включая товары без проблем, с теми же колонками и статусами контента.`,
-  ].join("\n");
 }
 
 function buildMarkdown({
@@ -804,11 +591,9 @@ function buildMarkdown({
   baseByArticle,
   stockDate,
   cabinetByArticle,
-  marketerByArticle,
   designLinksByArticle,
   crmIdsByArticle,
   cardsByArticle,
-  recommendationDetails,
   planMonth,
   generatedAt,
 }) {
@@ -828,7 +613,6 @@ function buildMarkdown({
       fboStockText(baseByArticle, article),
       valueOrDash(category),
       valueOrDash(cabinetByArticle.get(article)),
-      valueOrDash(marketerByArticle.get(article)),
       problemByFlag(row.has_recommendations),
       problemByFlag(row.has_rich, true),
       problemByFlag(row.has_video),
@@ -837,14 +621,6 @@ function buildMarkdown({
 
   const tableRows = buildContentTableRows(rows);
   const allContentTableRows = buildContentTableRows(allRows);
-  const recommendationDetailRows = buildRecommendationDetailRows({
-    rows,
-    baseByArticle,
-    cabinetByArticle,
-    cardsByArticle,
-    recommendationDetails,
-  });
-
   const baseStats = [...baseByArticle.values()].reduce(
     (acc, item) => {
       if (item.planQty > 10) acc.withPlan += 1;
@@ -855,27 +631,11 @@ function buildMarkdown({
     { withPlan: 0, withFbo: 0, withBoth: 0 },
   );
 
-  const problemTotals = (sourceRows) => sourceRows.reduce(
-    (acc, cells) => {
-      if (cells[9] === "да") acc.recommendations += 1;
-      if (cells[10] === "да") acc.rich += 1;
-      if (cells[11] === "да") acc.video += 1;
-      if (cells[9] === "-" && cells[10] === "-" && cells[11] === "-") acc.withoutProblems += 1;
-      return acc;
-    },
-    { recommendations: 0, rich: 0, video: 0, withoutProblems: 0 },
-  );
-
-  const problemSummary = problemTotals(tableRows);
-  const allContentSummary = problemTotals(allContentTableRows);
+  const problemSummary = countProblems(tableRows);
+  const allContentSummary = countProblems(allContentTableRows);
   const tableHeader = [
-    "| CRM ID | Артикул | Дизайн | Название товара | Бренд | Остаток FBO | Категория | Кабинет | Маркетолог | Проблема рекомендации | Проблема рич-контент | Проблема видео |",
-    "|---|---|---|---|---|---|---|---|---|---|---|---|",
-  ];
-  const hints = [
-    "| **Подсказки для Ассистента** |",
-    "|---|",
-    "| 1. **Ссылка на дизайн:** если ссылки на дизайн нет или она неверная, запросить у отдела Контента добавление корректной ссылки на папку дизайна товара в CRM по CRM ID.<br>2. **Рич / видео:** если отсутствует папка какого-то носителя, поставить задачу отделу Контента на разработку этих носителей; можно одной задачей на весь список.<br>3. **Видео:** если видео нет, использовать анимацию. Лучший формат видео - анимация + видео. |",
+    `| ${CONTENT_COLUMNS.join(" | ")} |`,
+    `|${CONTENT_COLUMNS.map(() => "---").join("|")}|`,
   ];
   const exportBlock = (items) => [
     "| **Выгрузка** |",
@@ -894,8 +654,6 @@ function buildMarkdown({
     "",
     "**CRM ID:** значение из Google Sheets потока дизайнов, колонка A по WB-артикулу из ссылок www.wildberries.ru в колонке E.",
     "",
-    "**Маркетолог:** тег из Google Sheets, колонка H по артикулу из колонки B.",
-    "",
     "**Кабинет:** значение из нашей БД: `mp.wb_core__card.account_id` / `mp.mp_core__realtime_stocks_data.account_id` -> `mp.accounts`; ИП Карпачев нормализуется в Паша 1, ИП Сытин - в Стас 1.",
     "",
     "**Дизайн:** ссылка из Google Sheets, колонка S по WB-артикулу из ссылок www.wildberries.ru в колонке E.",
@@ -912,8 +670,6 @@ function buildMarkdown({
     `# ${INCOMPLETE_CONTENT_REPORT_TITLE}`,
     "",
     "> **Сформировано:** " + generatedAtText,
-    "",
-    ...hints,
     "",
     ...exportBlock([
       `Всего товаров: ${tableRows.length}`,
@@ -936,8 +692,6 @@ function buildMarkdown({
     "# Полный контент по Артикулам",
     "",
     "> **Сформировано:** " + generatedAtText,
-    "",
-    ...hints,
     "",
     ...exportBlock([
       `Всего товаров: ${allContentTableRows.length}`,
@@ -962,15 +716,17 @@ function buildMarkdown({
     allContentMarkdown: allContentMarkdownLines.join("\n"),
     tableRows,
     allContentTableRows,
-    recommendationDetailRows,
+    problemSummary,
   };
 }
 
 function validateContentRows(tableRows, label) {
   const errors = [];
   for (const [index, cells] of tableRows.entries()) {
-    if (cells.length !== 12) errors.push(`${label} row ${index + 1}: expected 12 cells, got ${cells.length}`);
-    for (const problemIndex of [9, 10, 11]) {
+    if (cells.length !== CONTENT_COLUMNS.length) {
+      errors.push(`${label} row ${index + 1}: expected ${CONTENT_COLUMNS.length} cells, got ${cells.length}`);
+    }
+    for (const problemIndex of PROBLEM_COLUMNS) {
       if (!["да", "-"].includes(cells[problemIndex])) {
         errors.push(`${label} row ${index + 1}: invalid problem value ${cells[problemIndex]}`);
       }
@@ -982,14 +738,11 @@ function validateContentRows(tableRows, label) {
   return errors;
 }
 
-function validate(tableRows, allContentTableRows, recommendationDetailRows) {
+function validate(tableRows, allContentTableRows) {
   const errors = [
     ...validateContentRows(tableRows, "incomplete"),
     ...validateContentRows(allContentTableRows, "all-content"),
   ];
-  for (const [index, cells] of recommendationDetailRows.entries()) {
-    if (cells.length !== 10) errors.push(`recommendation row ${index + 1}: expected 10 cells, got ${cells.length}`);
-  }
   if (errors.length) {
     throw new Error(`Validation failed:\n${errors.slice(0, 20).join("\n")}`);
   }
@@ -1001,8 +754,7 @@ async function main() {
   const cardArticles = [...baseByArticle.keys()];
 
   process.stderr.write(`Base articles: ${baseByArticle.size}\n`);
-  const [marketers, designs, cardsByArticle] = await Promise.all([
-    loadMarketers(),
+  const [designs, cardsByArticle] = await Promise.all([
     loadDesigns(),
     loadCardsByArticle(cardArticles),
   ]);
@@ -1010,43 +762,33 @@ async function main() {
   const problemRows = filterProblemRows(allRows);
   process.stderr.write(`Problem rows after WB card.json filter: ${problemRows.length}\n`);
   process.stderr.write(`All base rows: ${allRows.length}\n`);
-  const recommendationDetails = loadRecommendationDetails();
-  process.stderr.write(`Recommendation detail rows: ${recommendationDetails.payload.rows.length}\n`);
-
-  const { markdown, allContentMarkdown, tableRows, allContentTableRows, recommendationDetailRows } = buildMarkdown({
+  const { markdown, allContentMarkdown, tableRows, allContentTableRows, problemSummary } = buildMarkdown({
     rows: problemRows,
     allRows,
     baseByArticle,
     stockDate,
     cabinetByArticle,
-    marketerByArticle: marketers.marketerByArticle,
     designLinksByArticle: designs.designLinksByArticle,
     crmIdsByArticle: designs.crmIdsByArticle,
     cardsByArticle,
-    recommendationDetails,
     planMonth,
     generatedAt,
   });
 
-  validate(tableRows, allContentTableRows, recommendationDetailRows);
+  validate(tableRows, allContentTableRows);
   fs.writeFileSync(OUT_INCOMPLETE_MD, markdown, "utf8");
   fs.writeFileSync(OUT_ALL_CONTENT_MD, allContentMarkdown, "utf8");
   const pachcaMessage = buildPachcaMessage({ tableRows, generatedAt, stockDate, planMonth });
-  const pachcaThreadMessage = buildPachcaThreadMessage();
-  const pachcaMarketerSummaryMessage = buildPachcaMarketerSummaryMessage(tableRows);
   process.stdout.write(
     JSON.stringify(
       {
         incompleteOut: OUT_INCOMPLETE_MD,
         allContentOut: OUT_ALL_CONTENT_MD,
-        recommendationsOut: OUT_RECOMMENDATIONS_MD,
         pachcaMessage,
-        pachcaThreadMessage,
-        pachcaMarketerSummaryMessage,
         baseArticles: baseByArticle.size,
         problemRows: problemRows.length,
         allBaseRows: allRows.length,
-        recommendationProblemRows: recommendationDetailRows.length,
+        recommendationProblemRows: problemSummary.recommendations,
         stockDate,
         planMonth,
       },
