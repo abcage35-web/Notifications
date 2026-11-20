@@ -1,6 +1,7 @@
 *.json
 !package.json
 !package-lock.json
+!/config/wb-jam-subscriptions.json
 *.log
 *.tmp
 *.md

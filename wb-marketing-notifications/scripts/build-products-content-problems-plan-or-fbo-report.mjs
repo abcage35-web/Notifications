@@ -7,6 +7,12 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const JAM_SUBSCRIPTIONS_PATH = path.join(ROOT, "config", "wb-jam-subscriptions.json");
+const RECOMMENDATIONS_BY_JAM_TARIFF = new Map([
+  ["Стандартный", false],
+  ["Продвинутый", true],
+  ["Премиальный", true],
+]);
 const OUT_INCOMPLETE_MD = path.join(ROOT, "Незаполненный контент по Артикулам.md");
 const OUT_ALL_CONTENT_MD = path.join(ROOT, "Полный контент по Артикулам.md");
 const BASKET_CACHE_PATH = path.join(ROOT, ".wb-basket-cache.json");
@@ -30,6 +36,35 @@ const BASKET_VOL_RANGES = [
   [8111, "36"], [8349, "37"], [8669, "38"], [9134, "39"], [9430, "40"],
   [9999, "41"],
 ];
+
+function loadJamSubscriptions(reportDate) {
+  const { accounts } = JSON.parse(fs.readFileSync(JAM_SUBSCRIPTIONS_PATH, "utf8"));
+  const subscriptions = new Map();
+  for (const account of accounts) {
+    if (!Number.isSafeInteger(account.account_id) || subscriptions.has(account.account_id)) {
+      throw new Error("Invalid or duplicate account_id in WB Jam subscriptions");
+    }
+    if (typeof account.tariff !== "string" || !account.tariff.trim() ||
+        (account.valid_until_date !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(account.valid_until_date)) ||
+        (account.recommendations_option_enabled !== undefined &&
+         typeof account.recommendations_option_enabled !== "boolean")) {
+      throw new Error("Invalid WB Jam subscription for account " + account.account_id);
+    }
+    const availability = account.valid_until_date && account.valid_until_date < reportDate
+      ? null
+      : account.recommendations_option_enabled === true ||
+        (RECOMMENDATIONS_BY_JAM_TARIFF.get(account.tariff) ?? null);
+    subscriptions.set(account.account_id, availability);
+  }
+  return subscriptions;
+}
+
+function isRecommendationProblem(card, accountIds, subscriptions) {
+  if (card?.has_seller_recommendations === true) return false;
+  if (accountIds.size !== 1) return null;
+  const accountId = accountIds.values().next().value;
+  return subscriptions.get(accountId) ?? null;
+}
 
 function readAnalyzerToken() {
   if (process.env.ABCAGE_ANALYZER_TOKEN) return process.env.ABCAGE_ANALYZER_TOKEN;
@@ -345,9 +380,12 @@ async function loadBaseArticlesFromMysql() {
           article,
           planQty: Number(row.total_plan_qty || 0),
           fbo: Number(row.total_fbo || 0),
+          accountIds: new Set(),
         });
       }
 
+      // Keep account identity separate from the display name, including unnamed accounts.
+      baseByArticle.get(article).accountIds.add(Number(row.account_id) || null);
       const cabinet = normalizeCabinet(row.cabinet);
       if (!cabinet) continue;
       const cabinets = cabinetsByArticle.get(article) || [];
@@ -469,7 +507,7 @@ async function loadCardsByArticle(articles) {
   return new Map(entries);
 }
 
-function buildContentRowsFromOpenWb(baseByArticle, cardsByArticle) {
+function buildContentRowsFromOpenWb(baseByArticle, cardsByArticle, subscriptions) {
   return [...baseByArticle.values()]
     .sort((a, b) => Number(a.article) - Number(b.article))
     .map((item) => {
@@ -480,7 +518,7 @@ function buildContentRowsFromOpenWb(baseByArticle, cardsByArticle) {
         product_name: String(card?.imt_name || card?.slug || "").trim(),
         category_name: String(card?.subj_name || "").trim(),
         stock_value: item.fbo,
-        has_recommendations: card?.has_seller_recommendations === true ? 1 : 0,
+        recommendation_problem: isRecommendationProblem(card, item.accountIds, subscriptions),
         has_rich: card?.has_rich === true ? 1 : 0,
         has_video: card?.media?.has_video === true ? 1 : 0,
         sort_index: 0,
@@ -491,7 +529,7 @@ function buildContentRowsFromOpenWb(baseByArticle, cardsByArticle) {
 
 function filterProblemRows(rows) {
   return rows.filter((row) =>
-    Number(row.has_recommendations) !== 1 ||
+    row.recommendation_problem === true ||
     Number(row.has_rich) === 0 ||
     Number(row.has_video) !== 1,
   );
@@ -553,7 +591,7 @@ function countProblems(tableRows) {
   return totals;
 }
 
-function buildPachcaMessage({ tableRows, generatedAt, stockDate, planMonth }) {
+function buildPachcaMessage({ tableRows, generatedAt, stockDate, planMonth, uncheckedTariffRows }) {
   const byCabinet = new Map();
   for (const cells of tableRows) {
     const cabinet = cells[CABINET_COLUMN] === "-" ? "Кабинет не определён" : cells[CABINET_COLUMN];
@@ -574,6 +612,9 @@ function buildPachcaMessage({ tableRows, generatedAt, stockDate, planMonth }) {
     "",
     `**Всего:** ${countsText(tableRows)}`,
   ];
+  if (uncheckedTariffRows) {
+    lines.push("", "Карточек, для которых не удалось определить доступность рекомендаций по тарифу — " + uncheckedTariffRows + ".");
+  }
   if (byCabinet.size) {
     const cabinets = [...byCabinet.keys()].sort((a, b) => a.localeCompare(b, "ru"));
     lines.push("", "**По кабинетам**");
@@ -596,6 +637,7 @@ function buildMarkdown({
   cardsByArticle,
   planMonth,
   generatedAt,
+  uncheckedTariffRows,
 }) {
   const generatedAtText = formatMskDateTime(generatedAt);
   const buildContentTableRows = (sourceRows) => sourceRows.map((row) => {
@@ -613,7 +655,7 @@ function buildMarkdown({
       fboStockText(baseByArticle, article),
       valueOrDash(category),
       valueOrDash(cabinetByArticle.get(article)),
-      problemByFlag(row.has_recommendations),
+      row.recommendation_problem === true ? "да" : "-",
       problemByFlag(row.has_rich, true),
       problemByFlag(row.has_video),
     ];
@@ -651,6 +693,11 @@ function buildMarkdown({
     `**База отбора:** всего ${baseByArticle.size} артикулов; с планом продаж ${baseStats.withPlan}; с FBO > 10 ${baseStats.withFbo}; одновременно с планом и FBO > 10 ${baseStats.withBoth}.`,
     "",
     "**Статусы проблем:** открытый WB `card.json` по артикулу: `has_seller_recommendations`, `has_rich`, `media.has_video`.",
+    "",
+    "**Рекомендации продавца:** отсутствие считается проблемой только при доступной функции по тарифу кабинета или отдельно подключённой опции.",
+    ...(uncheckedTariffRows ? [
+      "Карточек, для которых не удалось определить доступность рекомендаций по тарифу — " + uncheckedTariffRows + ".",
+    ] : []),
     "",
     "**CRM ID:** значение из Google Sheets потока дизайнов, колонка A по WB-артикулу из ссылок www.wildberries.ru в колонке E.",
     "",
@@ -750,6 +797,7 @@ function validate(tableRows, allContentTableRows) {
 
 async function main() {
   const generatedAt = nowIso();
+  const subscriptions = loadJamSubscriptions(todayInTbilisi());
   const { stockDate, planMonth, baseByArticle, cabinetByArticle } = await loadBaseArticlesFromMysql();
   const cardArticles = [...baseByArticle.keys()];
 
@@ -758,7 +806,8 @@ async function main() {
     loadDesigns(),
     loadCardsByArticle(cardArticles),
   ]);
-  const allRows = buildContentRowsFromOpenWb(baseByArticle, cardsByArticle);
+  const allRows = buildContentRowsFromOpenWb(baseByArticle, cardsByArticle, subscriptions);
+  const uncheckedTariffRows = allRows.filter((row) => row.recommendation_problem === null).length;
   const problemRows = filterProblemRows(allRows);
   process.stderr.write(`Problem rows after WB card.json filter: ${problemRows.length}\n`);
   process.stderr.write(`All base rows: ${allRows.length}\n`);
@@ -773,12 +822,13 @@ async function main() {
     cardsByArticle,
     planMonth,
     generatedAt,
+    uncheckedTariffRows,
   });
 
   validate(tableRows, allContentTableRows);
   fs.writeFileSync(OUT_INCOMPLETE_MD, markdown, "utf8");
   fs.writeFileSync(OUT_ALL_CONTENT_MD, allContentMarkdown, "utf8");
-  const pachcaMessage = buildPachcaMessage({ tableRows, generatedAt, stockDate, planMonth });
+  const pachcaMessage = buildPachcaMessage({ tableRows, generatedAt, stockDate, planMonth, uncheckedTariffRows });
   process.stdout.write(
     JSON.stringify(
       {
