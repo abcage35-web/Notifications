@@ -490,7 +490,10 @@ def load_rk_by_article(db, articles):
             FROM mp.wb_core__card card
             JOIN mp.wb_core__campaign campaign
               ON campaign.account_id = card.account_id
-             AND FIND_IN_SET(CAST(card.sku AS CHAR), REPLACE(CAST(campaign.sku_list AS CHAR), ' ', '')) > 0
+             AND REGEXP_LIKE(
+                    CAST(campaign.sku_list AS CHAR),
+                    CONCAT('(^|,)[[:space:]]*', CAST(card.sku AS CHAR), '[[:space:]]*(,|$)')
+                 )
             WHERE CAST(card.sku AS UNSIGNED) IN ({article_num_sql})
               AND campaign.state IN (4, 9, 11)
         ) current_campaigns

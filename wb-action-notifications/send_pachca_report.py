@@ -2,6 +2,7 @@
 import json
 import mimetypes
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -22,13 +23,20 @@ def required_env(name):
 
 
 def build_report():
-    completed = subprocess.run(
-        [sys.executable, str(ROOT / "build_action_report.py")],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-        check=True,
-    )
+    try:
+        completed = subprocess.run(
+            [sys.executable, str(ROOT / "build_action_report.py")],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        # Do not echo report data or service responses in this public runner.
+        frames = re.findall(r'File ".*?([\\/][^\\/"]+\.py)", line (\d+), in (\w+)', exc.stderr or "")
+        own = [f"{name[1:]}:{line} ({fn})" for name, line, fn in frames
+               if name[1:] in {"build_action_report.py", "build_sheet_supplies_md.py", "custom_wb_fbo_supplies.py"}]
+        raise RuntimeError("Ошибка построения отчёта WB: " + " → ".join(own[-5:])) from None
     return json.loads(completed.stdout)
 
 

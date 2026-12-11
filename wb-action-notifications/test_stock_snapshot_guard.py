@@ -53,6 +53,17 @@ class StockSnapshotGuardTest(unittest.TestCase):
         self.assertIn("warehouse_id IN (-999999, -999998)", sql)
         self.assertNotIn("unsafe", sql)
 
+    def test_campaign_lookup_uses_ordinary_read_only_sql(self):
+        db = mock.Mock()
+        db.query.return_value = [{"sku": "123", "rk_count": 1, "paused_count": 1}]
+        result = actions.fbo.load_rk_by_article(db, {"123"})
+        sql = db.query.call_args.args[0]
+        self.assertTrue(sql.lstrip().startswith("SELECT "))
+        self.assertNotIn("REPLACE(", sql)
+        self.assertIn("REGEXP_LIKE", sql)
+        self.assertEqual(result["123"]["rk_paused_count"], 1)
+        self.assertTrue(result["123"]["rk_created"])
+
     def test_uses_current_healthy_snapshot(self):
         snapshot = actions.fbo.choose_wb_stock_snapshot(
             [
