@@ -149,15 +149,36 @@ class PachcaSendGuardTest(unittest.TestCase):
     def test_verifies_exact_private_test_room(self):
         with mock.patch.dict(os.environ, {"PACHCA_CHAT_ID": TEST_CHAT_ID}):
             with mock.patch("wb_report_delivery.requests.get") as get:
-                get.return_value.json.return_value = {
-                    "data": {"id": int(TEST_CHAT_ID), "name": "Новая беседа", "personal": False,
-                             "archived": False, "public": False},
-                }
+                card = {"id": int(TEST_CHAT_ID), "name": "Новая беседа", "personal": False,
+                        "archived": False, "public": False}
+                def response(url, **_):
+                    if url.endswith("/profile"):
+                        return mock.Mock(**{"json.return_value": {"data": {"id": 721634, "bot": True}}})
+                    return mock.Mock(**{"json.return_value": {"data": card}})
+                get.side_effect = response
                 self.assertEqual(verify_test_chat("mock"), TEST_CHAT_ID)
-                get.return_value.json.return_value["data"]["name"] = "РК/цены"
+                card["name"] = "РК/цены"
                 with self.assertRaisesRegex(RuntimeError, "не подтвердил"):
                     verify_test_chat("mock")
 
+    def test_unknown_review_metrics_do_not_trigger_bzo(self):
+        self.assertFalse(actions.is_bzo_action({"fbo": 55, "nm_feedbacks": 1, "orders_7d": 1}))
+        self.assertTrue(actions.is_bzo_action({
+            "fbo": 55, "nm_feedbacks": 1, "orders_7d": 1, "feedback_points": 0,
+            "card_metrics_verified": True,
+        }))
+
+    def test_order_queries_keep_datetime_index_available(self):
+        db = mock.Mock()
+        db.query.return_value = []
+        actions.fbo.load_orders_7d_by_article(db, {"123"})
+        sql = db.query.call_args.args[0]
+        self.assertIn("order_date >=", sql)
+        self.assertNotIn("DATE(order_date)", sql)
+        actions.load_orders_3d_excluding_today(db, {"123"})
+        sql = db.query.call_args.args[0]
+        self.assertIn("order_date <", sql)
+        self.assertNotIn("DATE(order_date)", sql)
 
 
 if __name__ == "__main__":

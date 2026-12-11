@@ -276,7 +276,7 @@ def load_manager_by_article():
     return managers
 
 
-def load_wb_card_metrics_by_article(articles):
+def load_wb_card_metrics_by_article(articles, db=None):
     result = {}
     errors = []
     article_list = sorted({str(article) for article in articles if str(article).isdigit()})
@@ -298,12 +298,13 @@ def load_wb_card_metrics_by_article(articles):
             headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
         )
         try:
-            with urlopen(request, timeout=30) as response:
+            with urlopen(request, timeout=8) as response:
                 payload = json.loads(response.read().decode("utf-8"))
         except Exception as exc:
-            errors.append(f"{chunk[0]}...{chunk[-1]}: {exc}")
-            continue
-        for product in payload.get("products") or []:
+            errors.append(type(exc).__name__)
+            # Stop querying a failing public endpoint; use the validated data fallback.
+            break
+        for product in payload.get("products") or (payload.get("data") or {}).get("products") or []:
             article = str(product.get("id") or "")
             try:
                 points = int(float(product.get("feedbackPoints") or 0))
@@ -320,11 +321,26 @@ def load_wb_card_metrics_by_article(articles):
             if article:
                 result[article] = {
                     "feedback_points": points,
+                    "card_metrics_verified": True,
                     "nm_feedbacks": nm_feedbacks,
                     "nm_review_rating": nm_review_rating,
                 }
-    if errors and STRICT_SOURCE_LOADING:
-        raise RuntimeError("Не удалось загрузить WB card metrics: " + "; ".join(errors))
+    missing = sorted(set(article_list) - result.keys())
+    if missing and db is not None:
+        # The Analyzer cache provides observed ratings/counts, not bonus status.
+        # Never take a missing bonus value as 0 for BZO recommendations.
+        article_sql = ",".join(missing)
+        for row in db.query(
+            f"SELECT CAST(sku AS CHAR) AS sku, rating, feedbacks "
+            f"FROM mp.products_external_data WHERE sku IN ({article_sql}) "
+            "AND updated_at >= CURRENT_DATE - INTERVAL 2 DAY"
+        ):
+            result[str(row["sku"])] = {
+                "feedback_points": None,
+                "card_metrics_verified": False,
+                "nm_feedbacks": row.get("feedbacks"),
+                "nm_review_rating": row.get("rating"),
+            }
     return result
 
 
@@ -542,8 +558,8 @@ def load_orders_7d_by_article(db, articles):
                COUNT(DISTINCT COALESCE(NULLIF(srid, ''), order_number)) AS orders_7d
         FROM mp.wb_core__order
         WHERE CAST(sku AS UNSIGNED) IN ({article_num_sql})
-          AND DATE(order_date) BETWEEN DATE('{START.isoformat()}') - INTERVAL 6 DAY
-                                  AND DATE('{START.isoformat()}')
+          AND order_date >= DATE('{START.isoformat()}') - INTERVAL 6 DAY
+          AND order_date < DATE('{START.isoformat()}') + INTERVAL 1 DAY
           AND COALESCE(is_cancel, 0) = 0
         GROUP BY sku;
         """
@@ -714,12 +730,14 @@ def main():
             ad_spend_by_article = load_ad_spend_by_article(db, stock_skus)
             orders_7d_by_article = load_orders_7d_by_article(db, stock_skus)
             price_by_article = load_price_by_article(db, stock_skus)
+            wb_card_metrics_by_article = load_wb_card_metrics_by_article(stock_skus, db)
         else:
             stock_rows = []
             rk_by_article = {}
             ad_spend_by_article = {}
             orders_7d_by_article = {}
             price_by_article = {}
+            wb_card_metrics_by_article = {}
     finally:
         db.close()
 
@@ -728,7 +746,6 @@ def main():
     stocks = {str(r.get("sku")): int(float(r.get("fbo_current") or 0)) for r in stock_rows}
     marketer_by_article = load_marketer_by_article()
     manager_by_article = load_manager_by_article()
-    wb_card_metrics_by_article = load_wb_card_metrics_by_article(stock_skus)
 
     grouped = defaultdict(
         lambda: {
@@ -777,9 +794,10 @@ def main():
         grouped[key]["rk_campaign_ids"] = rk_info.get("rk_campaign_ids", "")
         grouped[key]["ad_spend_3d"] = ad_spend_by_article.get(article, 0)
         wb_metrics = wb_card_metrics_by_article.get(article, {})
-        grouped[key]["feedback_points"] = int(wb_metrics.get("feedback_points") or 0)
-        grouped[key]["nm_feedbacks"] = int(wb_metrics.get("nm_feedbacks") or 0)
-        grouped[key]["nm_review_rating"] = float(wb_metrics.get("nm_review_rating") or 0)
+        grouped[key]["card_metrics_verified"] = bool(wb_metrics.get("card_metrics_verified"))
+        grouped[key]["feedback_points"] = wb_metrics.get("feedback_points")
+        grouped[key]["nm_feedbacks"] = int(wb_metrics["nm_feedbacks"]) if wb_metrics.get("nm_feedbacks") is not None else None
+        grouped[key]["nm_review_rating"] = float(wb_metrics["nm_review_rating"]) if wb_metrics.get("nm_review_rating") is not None else None
         grouped[key]["orders_7d"] = orders_7d_by_article.get(article, 0)
         price_info = price_by_article.get(article, {})
         grouped[key]["price_before_spp"] = float(price_info.get("price_before_spp") or 0)
@@ -806,6 +824,8 @@ def main():
         return text
 
     def bzo_label(info):
+        if not info.get("card_metrics_verified"):
+            return "не проверено"
         points = int(info.get("feedback_points") or 0)
         if points > 0:
             return f"да ({rub(points)})"
@@ -817,13 +837,14 @@ def main():
     def needs_bzo_action(info):
         return (
             has_action_stock(info)
+            and info.get("card_metrics_verified")
             and int(info.get("feedback_points") or 0) <= 0
             and int(info.get("nm_feedbacks") or 0) <= 10
             and int(info.get("orders_7d") or 0) <= 10
         )
 
     def reviews_label(info):
-        return str(int(info.get("nm_feedbacks") or 0))
+        return str(int(info["nm_feedbacks"])) if info.get("nm_feedbacks") is not None else "—"
 
     def rating_label(info):
         rating = float(info.get("nm_review_rating") or 0)

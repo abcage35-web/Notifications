@@ -12,7 +12,7 @@ import requests
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent))
-from wb_report_delivery import PACHCA_API_BASE, unping, verify_test_chat
+from wb_report_delivery import PACHCA_API_BASE, find_same_message, unping, verify_test_chat, verify_written_message
 
 
 def required_env(name):
@@ -111,9 +111,15 @@ def main():
     md_path = Path(report["md"])
     message_path = Path(report["message"])
 
-    file_payload = upload_file(token, md_path)
     content = unping(message_path.read_text(encoding="utf-8").strip())
+    previous = find_same_message(token, chat_id, content)
+    if previous:
+        verify_written_message(token, chat_id, previous)
+        print(json.dumps({"status": "already_delivered", "message_id": previous}, ensure_ascii=False))
+        return
+    file_payload = upload_file(token, md_path)
     message_id = send_message(token, "discussion", chat_id, content, [file_payload])
+    verify_written_message(token, chat_id, message_id)
 
     print(
         json.dumps(

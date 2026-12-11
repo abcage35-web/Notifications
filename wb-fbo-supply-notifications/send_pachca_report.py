@@ -11,7 +11,7 @@ import requests
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent))
-from wb_report_delivery import PACHCA_API_BASE, unping, verify_test_chat
+from wb_report_delivery import PACHCA_API_BASE, find_same_message, unping, verify_test_chat, verify_written_message
 
 
 def required_env(name):
@@ -106,15 +106,22 @@ def main():
     message_path = Path(report["message"])
     thread_message_path = Path(report["thread_message"])
 
-    file_payload = upload_file(token, md_path)
     content = unping(message_path.read_text(encoding="utf-8").strip())
+    previous = find_same_message(token, chat_id, content)
+    if previous:
+        verify_written_message(token, chat_id, previous)
+        print(json.dumps({"status": "already_delivered", "message_id": previous}, ensure_ascii=False))
+        return
+    file_payload = upload_file(token, md_path)
     message_id = send_message(token, "discussion", chat_id, content, [file_payload])
+    verify_written_message(token, chat_id, message_id)
 
     thread_content = unping(thread_message_path.read_text(encoding="utf-8").strip())
     thread_id = None
     if thread_content:
         thread_id = create_thread(token, message_id)
-        send_message(token, "thread", thread_id, thread_content)
+        reply_id = send_message(token, "thread", thread_id, thread_content)
+        verify_written_message(token, chat_id, reply_id)
 
     print(
         json.dumps(

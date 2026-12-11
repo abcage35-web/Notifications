@@ -80,12 +80,16 @@ def price_message_label(info):
 
 
 def reviews_rating_label(info):
+    if info.get("nm_feedbacks") is None:
+        return "—"
     rating = float(info.get("nm_review_rating") or 0)
     rating_label = f"{rating:.1f}".replace(".", ",") if rating else "0"
     return f"{int(info.get('nm_feedbacks') or 0)} ({rating_label} ★)"
 
 
 def bzo_label(info):
+    if not info.get("card_metrics_verified"):
+        return "не проверено"
     points = int(info.get("feedback_points") or 0)
     return f"да ({rub(points)})" if points > 0 else "нет"
 
@@ -201,8 +205,8 @@ def load_orders_3d_excluding_today(db, articles):
                    MAX(order_price) AS order_price
             FROM mp.wb_core__order
             WHERE CAST(sku AS UNSIGNED) IN ({article_num_sql})
-              AND DATE(order_date) BETWEEN DATE('{orders_from.isoformat()}')
-                                      AND DATE('{orders_to.isoformat()}')
+              AND order_date >= DATE('{orders_from.isoformat()}')
+              AND order_date < DATE('{orders_to.isoformat()}') + INTERVAL 1 DAY
               AND COALESCE(is_cancel, 0) = 0
             GROUP BY sku, order_key
         ) dedup_orders
@@ -257,12 +261,12 @@ def enrich_items():
         orders_7d_by_article = fbo.load_orders_7d_by_article(db, articles)
         orders_3d_by_article = load_orders_3d_excluding_today(db, articles)
         price_by_article = fbo.load_price_by_article(db, articles)
+        wb_metrics_by_article = fbo.load_wb_card_metrics_by_article(articles, db)
     finally:
         db.close()
 
     marketer_by_article = fbo.load_marketer_by_article()
     manager_by_article = fbo.load_manager_by_article()
-    wb_metrics_by_article = fbo.load_wb_card_metrics_by_article(articles)
     nearest_supplies = load_nearest_supplies()
 
     for article, info in items.items():
@@ -278,9 +282,10 @@ def enrich_items():
         info["revenue_3d_excl_today"] = float(order_stats.get("revenue_3d_excl_today") or 0)
         info["orders_7d"] = orders_7d_by_article.get(article, 0)
         metrics = wb_metrics_by_article.get(article, {})
-        info["feedback_points"] = int(metrics.get("feedback_points") or 0)
-        info["nm_feedbacks"] = int(metrics.get("nm_feedbacks") or 0)
-        info["nm_review_rating"] = float(metrics.get("nm_review_rating") or 0)
+        info["card_metrics_verified"] = bool(metrics.get("card_metrics_verified"))
+        info["feedback_points"] = metrics.get("feedback_points")
+        info["nm_feedbacks"] = int(metrics["nm_feedbacks"]) if metrics.get("nm_feedbacks") is not None else None
+        info["nm_review_rating"] = float(metrics["nm_review_rating"]) if metrics.get("nm_review_rating") is not None else None
         price = price_by_article.get(article, {})
         info["price_before_spp"] = float(price.get("price_before_spp") or 0)
         info["price_with_spp"] = float(price.get("price_with_spp") or 0)
@@ -312,6 +317,7 @@ def is_price_action(info):
 def is_bzo_action(info):
     return (
         has_action_stock(info)
+        and info.get("card_metrics_verified")
         and int(info.get("feedback_points") or 0) <= 0
         and int(info.get("nm_feedbacks") or 0) <= 10
         and int(info.get("orders_7d") or 0) <= 10
