@@ -181,5 +181,20 @@ class PachcaSendGuardTest(unittest.TestCase):
         self.assertNotIn("DATE(order_date)", sql)
 
 
+    def test_reports_do_not_render_marketer_tags(self):
+        row = {"article": "12345", "fbo": 55, "name": "Товар", "category": "Гантели",
+               "manager": "Менеджер", "marketer": "@marketing_example"}
+        for block in (
+            actions.message_item_line("create_rk", row),
+            actions.message_item_line("check_rk", row),
+            actions.message_item_line("disable_rk", row),
+            actions.table_row("create_rk", row),
+            "\n".join(actions.check_rk_message_lines([row])),
+        ):
+            self.assertNotIn("marketing_example", block)
+        self.assertIn("Гантели", "\n".join(actions.check_rk_message_lines([row])))
+        self.assertIn("Менеджер", actions.table_row("create_rk", row))
+
+
 if __name__ == "__main__":
     unittest.main()

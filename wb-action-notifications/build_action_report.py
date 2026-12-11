@@ -94,10 +94,6 @@ def bzo_label(info):
     return f"да ({rub(points)})" if points > 0 else "нет"
 
 
-def message_marketer_label(info):
-    return "`не указан маркетолог`" if info.get("marketer") == "-" else info["marketer"]
-
-
 def message_manager_label(info):
     return "`не указан менеджер`" if info.get("manager") == "-" else info["manager"]
 
@@ -265,7 +261,6 @@ def enrich_items():
     finally:
         db.close()
 
-    marketer_by_article = fbo.load_marketer_by_article()
     manager_by_article = fbo.load_manager_by_article()
     nearest_supplies = load_nearest_supplies()
 
@@ -291,7 +286,6 @@ def enrich_items():
         info["price_with_spp"] = float(price.get("price_with_spp") or 0)
         info["spp_percent"] = float(price.get("spp_percent") or 0)
         info["manager"] = manager_by_article.get(article, "-")
-        info["marketer"] = marketer_by_article.get(article, "-")
         info["nearest_supply"] = nearest_supplies.get(article)
 
         orders_3d = int(info["orders_3d_excl_today"])
@@ -371,13 +365,13 @@ def message_item_line(action, info):
             f"{info['name']} {bzo_message_recipient_label(info)}"
         )
     if action == "create_rk":
-        return f"{base} / Траты (3д): {code_value(rub(info.get('ad_spend_3d')))} / {info['name']} {message_marketer_label(info)}"
+        return f"{base} / Траты (3д): {code_value(rub(info.get('ad_spend_3d')))} / {info['name']}"
     if action == "check_rk":
         return (
             f"{base} / Обор-сть (3д): {code_value(number(info.get('turnover_3d')) + ' д')} / "
             f"Траты (3д): {code_value(rub(info.get('ad_spend_3d')))} / "
             f"ДРР (3д): {code_value(pct(info.get('drr_3d_excl_today')))} / "
-            f"{info['name']} {message_marketer_label(info)}"
+            f"{info['name']}"
         )
     if action == "disable_rk":
         return (
@@ -386,40 +380,24 @@ def message_item_line(action, info):
             f"Траты (вчера): {code_value(rub(info.get('ad_spend_yesterday')))} / "
             f"ДРР (3д): {code_value(pct(info.get('drr_3d_excl_today')))} / "
             f"Ближайшая поставка: {code_value(nearest_supply_label(info))} / "
-            f"{info['name']} {message_marketer_label(info)}"
+            f"{info['name']}"
         )
     return "-"
 
 
 def check_rk_message_lines(rows):
-    grouped = defaultdict(lambda: defaultdict(list))
+    grouped = defaultdict(list)
     for item in rows:
         category = str(item.get("category") or "-").strip() or "-"
-        marketer = message_marketer_label(item)
-        grouped[marketer][category].append(item)
-
+        grouped[category].append(item)
     lines = []
-    marketer_keys = sorted(
-        grouped,
-        key=lambda marketer: (
-            -sum(len(items) for items in grouped[marketer].values()),
-            marketer.casefold(),
-        ),
-    )
-    for marketer in marketer_keys:
-        lines.append(f"• {marketer}")
-        category_groups = grouped[marketer]
-        category_keys = sorted(
-            category_groups,
-            key=lambda category: (-len(category_groups[category]), category.casefold()),
+    for category in sorted(grouped, key=lambda c: (-len(grouped[c]), c.casefold())):
+        articles = sorted(
+            [str(item["article"]) for item in grouped[category]],
+            key=lambda article: (0, int(article)) if article.isdigit() else (1, article),
         )
-        for category in category_keys:
-            articles = sorted(
-                [str(item["article"]) for item in category_groups[category]],
-                key=lambda article: (0, int(article)) if article.isdigit() else (1, article),
-            )
-            article_list = ", ".join(article_md(article) for article in articles)
-            lines.append(f"• • **{category}** / SKU: {code_value(len(articles))} / {article_list}")
+        article_list = ", ".join(article_md(article) for article in articles)
+        lines.append(f"• **{category}** / SKU: {code_value(len(articles))} / {article_list}")
     return lines
 
 
@@ -442,7 +420,7 @@ def table_row(action, info):
         f"{'да' if info.get('rk_created') else 'нет'} | {rub(info.get('ad_spend_3d'))} | "
         f"{number(info.get('turnover_3d')) if info.get('turnover_3d') is not None else '-'} | "
         f"{rub(info.get('ad_spend_3d_excl_today'))} | {pct(info.get('drr_3d_excl_today'))} | "
-        f"{nearest_supply_label(info)} | {md_cell(info.get('manager') or '-')} | {md_cell(info.get('marketer') or '-')} |"
+        f"{nearest_supply_label(info)} | {md_cell(info.get('manager') or '-')} |"
     )
 
 
@@ -498,8 +476,8 @@ def build_outputs(items, stock_snapshot):
     ]
 
     total_action_rows = 0
-    header = "| Артикул ВБ | Название товара | Категория | FBO | Действие | Цена / СПП | Отзывы и рейтинг | БЗО | Заказы (7д) | Наличие кампании РК | Траты (3д) | Оборачиваемость (3д) | Траты РК (3д без сегодня) | ДРР (3д без сегодня) | Ближайшая поставка FBO | Менеджер | Маркетолог |"
-    divider = "|---:|---|---|---:|---|---|---|---|---:|---|---:|---:|---:|---:|---|---|---|"
+    header = "| Артикул ВБ | Название товара | Категория | FBO | Действие | Цена / СПП | Отзывы и рейтинг | БЗО | Заказы (7д) | Наличие кампании РК | Траты (3д) | Оборачиваемость (3д) | Траты РК (3д без сегодня) | ДРР (3д без сегодня) | Ближайшая поставка FBO | Менеджер |"
+    divider = "|---:|---|---|---:|---|---|---|---|---:|---|---:|---:|---:|---:|---|---|"
 
     for key, title, rows in segments:
         md_lines.append(f"## {title}")

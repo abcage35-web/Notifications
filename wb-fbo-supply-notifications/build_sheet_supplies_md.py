@@ -24,11 +24,6 @@ STOCK_LOOKBACK_DAYS = int(os.getenv("WB_STOCK_LOOKBACK_DAYS", "7"))
 STOCK_MAX_AGE_DAYS = int(os.getenv("WB_STOCK_MAX_AGE_DAYS", "1"))
 STOCK_MIN_FBO_RATIO = float(os.getenv("WB_STOCK_MIN_FBO_RATIO", "0.2"))
 STOCK_MIN_POSITIVE_SKU_RATIO = float(os.getenv("WB_STOCK_MIN_POSITIVE_SKU_RATIO", "0.5"))
-MARKETER_CSV_URL = (
-    "https://docs.google.com/spreadsheets/d/"
-    "1STPnPgj8xSrvN-F3K96bDj_pmunCICHTjaj358pRaB4"
-    "/gviz/tq?tqx=out:csv&gid=1574673852&range=D1:H430"
-)
 MANAGER_CSV_URL = (
     "https://docs.google.com/spreadsheets/d/"
     "1FWuNKO08UeuxCX4DI_S0gMmqLImCQXMVLPSMQ_tXWRI"
@@ -39,37 +34,6 @@ PACHCA_API_BASE = "https://api.pachca.com/api/shared/v1"
 PACHCA_BZO_MENTION_QUERY = os.getenv("PACHCA_BZO_MENTION_QUERY", "Елена Ханжова")
 PACHCA_BZO_MENTION_FALLBACK = os.getenv("PACHCA_BZO_MENTION_FALLBACK", "@Елена Ханжова")
 PACHCA_BZO_MENTION = os.getenv("PACHCA_BZO_MENTION", "")
-
-MARKETER_BY_ARTICLE = {
-    # Source: Google Sheets "ОП > ОВР переводчик", tab "ОВР (настройка)", D:H.
-    "139710220": "@a.beaver",
-    "160798202": "@a.manokhin",
-    "224652683": "@a.beaver",
-    "228705953": "@a.manokhin",
-    "240176958": "@a.manokhin",
-    "240176959": "@a.manokhin",
-    "240176960": "@a.manokhin",
-    "253488182": "@a.nekrasov",
-    "261023141": "@a.nekrasov",
-    "262513832": "@a.manokhin",
-    "262513833": "@a.manokhin",
-    "263077943": "@a.manokhin",
-    "263077944": "@a.manokhin",
-    "263077945": "@a.manokhin",
-    "263077946": "@a.manokhin",
-    "263077947": "@a.manokhin",
-    "263077948": "@a.manokhin",
-    "263077949": "@a.manokhin",
-    "365479721": "@a.beaver",
-    "366314867": "@a.manokhin",
-    "390628787": "@a.nekrasov",
-    "697925600": "@a.beaver",
-    "699854628": "@a.manokhin",
-    "699854629": "@a.manokhin",
-    "837402498": "@a.nekrasov",
-    "837573827": "@a.beaver",
-    "837579658": "@a.beaver",
-}
 
 PACHCA_MENTION_CACHE = {}
 
@@ -228,26 +192,6 @@ def resolve_pachca_user_mention(query, fallback):
 
 def bzo_employee_mention():
     return resolve_pachca_user_mention(PACHCA_BZO_MENTION_QUERY, PACHCA_BZO_MENTION_FALLBACK)
-
-
-def load_marketer_by_article():
-    marketers = dict(MARKETER_BY_ARTICLE)
-    request = Request(MARKETER_CSV_URL, headers={"User-Agent": "Mozilla/5.0"})
-    try:
-        with urlopen(request, timeout=30) as response:
-            raw = response.read().decode("utf-8-sig")
-    except Exception as exc:
-        if STRICT_SOURCE_LOADING:
-            raise RuntimeError("Не удалось загрузить таблицу маркетологов") from exc
-        return marketers
-    for row in csv.reader(io.StringIO(raw)):
-        if len(row) < 5:
-            continue
-        article = str(row[0]).strip()
-        tag = str(row[4]).strip()
-        if article.isdigit() and tag.startswith("@"):
-            marketers[article] = tag
-    return marketers
 
 
 def load_manager_by_article():
@@ -744,7 +688,6 @@ def main():
     by_barcode = {str(r.get("barcode")): r for r in card_rows if r.get("barcode")}
     by_sku = {str(r.get("sku")): r for r in card_rows if r.get("sku") is not None}
     stocks = {str(r.get("sku")): int(float(r.get("fbo_current") or 0)) for r in stock_rows}
-    marketer_by_article = load_marketer_by_article()
     manager_by_article = load_manager_by_article()
 
     grouped = defaultdict(
@@ -754,7 +697,6 @@ def main():
             "category": "-",
             "manager": "-",
             "fbo": 0,
-            "marketer": "-",
             "rk_created": False,
             "rk_count": 0,
             "rk_campaign_ids": "",
@@ -787,7 +729,6 @@ def main():
         grouped[key]["category"] = category
         grouped[key]["manager"] = manager_by_article.get(article, "-")
         grouped[key]["fbo"] = stocks.get(article, 0)
-        grouped[key]["marketer"] = marketer_by_article.get(article, "-")
         rk_info = rk_by_article.get(article, {})
         grouped[key]["rk_created"] = bool(rk_info.get("rk_created"))
         grouped[key]["rk_count"] = int(rk_info.get("rk_count") or 0)
@@ -863,9 +804,6 @@ def main():
         label = "да" if info.get("rk_created") else f"**{underline_text('СОЗДАТЬ РК')}**"
         return f"{label} (траты 3д: {rub(info.get('ad_spend_3d'))})"
 
-    def message_marketer_label(info):
-        return "`не указан маркетолог`" if info.get("marketer") == "-" else info["marketer"]
-
     def message_manager_label(info):
         return "`не указан менеджер`" if info.get("manager") == "-" else info["manager"]
 
@@ -912,11 +850,11 @@ def main():
             )
         if has_action_stock(info) and not info.get("rk_created"):
             recommendations.append(
-                f"РК: **{underline_text('СОЗДАТЬ РК')}** (*траты 3д: {rub(info.get('ad_spend_3d'))}*) / {message_marketer_label(info)}"
+                f"РК: **{underline_text('СОЗДАТЬ РК')}** (*траты 3д: {rub(info.get('ad_spend_3d'))}*)"
             )
         elif has_action_stock(info) and include_rk_activity and float(info.get("ad_spend_3d") or 0) < 3000:
             recommendations.append(
-                f"РК: **ПРОВЕРИТЬ АКТИВНОСТЬ РК** (*траты 3д: {rub(info.get('ad_spend_3d'))}*) / {message_marketer_label(info)}"
+                f"РК: **ПРОВЕРИТЬ АКТИВНОСТЬ РК** (*траты 3д: {rub(info.get('ad_spend_3d'))}*)"
             )
         return recommendations
 
@@ -942,15 +880,15 @@ def main():
         if not day_items:
             lines.append("_Нет строк в источнике._")
         else:
-            lines.append("| Поставка | Артикул ВБ | Название товара | Категория | Действие | Наличие кампании РК | Траты (3д) | Отзывы и рейтинг | БЗО | Заказы (7д) | Цена / СПП | Менеджер | Маркетолог |")
-            lines.append("|---|---:|---|---|---|---|---:|---|---|---:|---|---|---|")
+            lines.append("| Поставка | Артикул ВБ | Название товара | Категория | Действие | Наличие кампании РК | Траты (3д) | Отзывы и рейтинг | БЗО | Заказы (7д) | Цена / СПП | Менеджер |")
+            lines.append("|---|---:|---|---|---|---|---:|---|---|---:|---|---|")
             for article, info in sorted(day_items, key=lambda x: (-x[1]["qty"], str(x[0]))):
                 if d == START:
                     supply = f"`{info['fbo']}` (`+{info['qty']}`)"
                 else:
                     supply = f"`{info['fbo']}` -> `+{info['qty']}`"
                 lines.append(
-                    f"| {supply} | {article_md(article)} | {md_cell(info['name'])} | {md_cell(info['category'])} | {action_label(info, needs_price_action(offset, info), offset == 0)} | {rk_created_label(info)} | {rub(info.get('ad_spend_3d'))} | {reviews_rating_label(info)} | {bzo_label(info)} | {int(info.get('orders_7d') or 0)} | {price_spp_label(info)} | {md_cell(info['manager'])} | {md_cell(info['marketer'])} |"
+                    f"| {supply} | {article_md(article)} | {md_cell(info['name'])} | {md_cell(info['category'])} | {action_label(info, needs_price_action(offset, info), offset == 0)} | {rk_created_label(info)} | {rub(info.get('ad_spend_3d'))} | {reviews_rating_label(info)} | {bzo_label(info)} | {int(info.get('orders_7d') or 0)} | {price_spp_label(info)} | {md_cell(info['manager'])} |"
                 )
         lines.append("")
 
@@ -1022,43 +960,18 @@ def main():
                 continue
             summary_lines.append(f"### {block_title}")
             summary_lines.append("")
-            summary_lines.append("| Поставка | Артикул ВБ | Название товара | Категория | Действие | Наличие кампании РК | Траты (3д) | Отзывы и рейтинг | БЗО | Заказы (7д) | Цена / СПП | Менеджер | Маркетолог |")
-            summary_lines.append("|---|---:|---|---|---|---|---:|---|---|---:|---|---|---|")
+            summary_lines.append("| Поставка | Артикул ВБ | Название товара | Категория | Действие | Наличие кампании РК | Траты (3д) | Отзывы и рейтинг | БЗО | Заказы (7д) | Цена / СПП | Менеджер |")
+            summary_lines.append("|---|---:|---|---|---|---|---:|---|---|---:|---|---|")
             for item in block_items:
                 item_offset = int(item.get("offset") or 0)
                 summary_lines.append(
-                    f"| {item['supply']} | {article_md(item['article'])} | {md_cell(item['name'])} | {md_cell(item['category'])} | {action_label(item, needs_price_action(item_offset, item), item_offset == 0)} | {rk_created_label(item)} | {rub(item.get('ad_spend_3d'))} | {reviews_rating_label(item)} | {bzo_label(item)} | {int(item.get('orders_7d') or 0)} | {price_spp_label(item)} | {md_cell(item['manager'])} | {md_cell(item['marketer'])} |"
+                    f"| {item['supply']} | {article_md(item['article'])} | {md_cell(item['name'])} | {md_cell(item['category'])} | {action_label(item, needs_price_action(item_offset, item), item_offset == 0)} | {rk_created_label(item)} | {rub(item.get('ad_spend_3d'))} | {reviews_rating_label(item)} | {bzo_label(item)} | {int(item.get('orders_7d') or 0)} | {price_spp_label(item)} | {md_cell(item['manager'])} |"
                 )
             summary_lines.append("")
     else:
         summary_lines.append("_Нет товаров, которые попали в текстовую сводку._")
         summary_lines.append("")
-    missing_marketer_by_article = {}
-    for item in action_items:
-        if item["marketer"] == "-" and item["article"] not in missing_marketer_by_article:
-            missing_marketer_by_article[item["article"]] = item
-
     thread_lines = []
-    if missing_marketer_by_article:
-        thread_lines.append(
-            "**@a.nekrasov, добавь, пожалуйста, ответственных маркетологов за артикулами:**"
-        )
-        for article, info in sorted(missing_marketer_by_article.items(), key=lambda x: str(x[0])):
-            thread_lines.append(f"- `{article}` / {info['name']}")
-
-    summary_lines.append("# ЗАПРОС НА ДОБАВЛЕНИЕ ОТВЕТСТВЕННЫХ МАРКЕТОЛОГОВ")
-    summary_lines.append("")
-    if missing_marketer_by_article:
-        summary_lines.extend(thread_lines)
-        summary_lines.append("")
-        summary_lines.append("Список артикулов для копирования:")
-        summary_lines.append("")
-        summary_lines.append("```text")
-        for article in sorted(missing_marketer_by_article, key=str):
-            summary_lines.append(str(article))
-        summary_lines.append("```")
-    else:
-        summary_lines.append("_Все товары из текстовой сводки имеют указанного маркетолога._")
     summary_lines.extend([
         "",
         "",
