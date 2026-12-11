@@ -10,7 +10,8 @@ import requests
 
 
 ROOT = Path(__file__).resolve().parent
-PACHCA_API_BASE = "https://api.pachca.com/api/shared/v1"
+sys.path.insert(0, str(ROOT.parent))
+from wb_report_delivery import PACHCA_API_BASE, unping, verify_test_chat
 
 
 def required_env(name):
@@ -80,7 +81,7 @@ def send_message(token, entity_type, entity_id, content, files=None):
 
 def main():
     token = required_env("PACHCA_TOKEN")
-    chat_id = required_env("PACHCA_CHAT_ID")
+    chat_id = verify_test_chat(token)
     report = build_report()
 
     if int(report.get("items") or 0) == 0:
@@ -103,16 +104,13 @@ def main():
     message_path = Path(report["message"])
 
     file_payload = upload_file(token, md_path)
-    content = message_path.read_text(encoding="utf-8").strip()
+    content = unping(message_path.read_text(encoding="utf-8").strip())
     message_id = send_message(token, "discussion", chat_id, content, [file_payload])
 
     print(
         json.dumps(
             {
                 "message_id": message_id,
-                "md": str(md_path),
-                "items": report.get("items"),
-                "segments": report.get("segments"),
             },
             ensure_ascii=False,
             indent=2,

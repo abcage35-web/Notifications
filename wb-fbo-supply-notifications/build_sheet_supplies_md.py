@@ -131,22 +131,62 @@ def choose_wb_stock_snapshot(stock_days, report_date=None):
     }
 
 
+WB_STOCK_ACCOUNT_IDS = (1, 2, 10, 11)
+WB_STOCK_ACCOUNTS_SQL = ", ".join(map(str, WB_STOCK_ACCOUNT_IDS))
+WB_STOCK_WHERE = (
+    f"account_id IN ({WB_STOCK_ACCOUNTS_SQL}) "
+    "AND sku IS NOT NULL AND sku > 0 "
+    # WB stores RF and RF oversized aggregate warehouses under negative IDs.
+    "AND (warehouse_id > 0 OR warehouse_id IN (-999999, -999998)) "
+    "AND COALESCE(warehouse_name, '') NOT IN "
+    "('Всего', 'Итого', 'В пути до получателей', 'В пути возвраты на склад')"
+)
+
+
 def load_valid_wb_stock_snapshot(db, report_date=None):
     report_date = report_date or START
     stock_days = db.query(
         f"""
-        SELECT date,
-               SUM(COALESCE(fbo, 0)) AS total_fbo,
-               COUNT(DISTINCT CASE WHEN COALESCE(fbo, 0) > 0 THEN sku END) AS positive_skus
-        FROM dbt.mp_core__fbo_warehouse_all
-        WHERE mp = 'wb'
-          AND date >= DATE('{report_date.isoformat()}') - INTERVAL {STOCK_LOOKBACK_DAYS} DAY
-          AND date <= DATE('{report_date.isoformat()}')
-        GROUP BY date
-        ORDER BY date DESC;
+        SELECT date_at AS date,
+               SUM(COALESCE(fbo_amount, 0)) AS total_fbo,
+               COUNT(DISTINCT CASE WHEN COALESCE(fbo_amount, 0) > 0 THEN sku END) AS positive_skus,
+               COUNT(DISTINCT CASE WHEN fbo_amount IS NOT NULL THEN account_id END) AS account_count
+        FROM mp.wb_core__stocks
+        WHERE {WB_STOCK_WHERE}
+          AND date_at >= DATE('{report_date.isoformat()}') - INTERVAL {STOCK_LOOKBACK_DAYS} DAY
+          AND date_at <= DATE('{report_date.isoformat()}')
+        GROUP BY date_at
+        ORDER BY date_at DESC;
         """
     )
-    return choose_wb_stock_snapshot(stock_days, report_date)
+    # An absent cabinet is not zero stock. Evaluate freshness and anomalies
+    # only on snapshots that cover every configured cabinet.
+    complete = [row for row in stock_days
+                if int(row.get("account_count") or 0) == len(WB_STOCK_ACCOUNT_IDS)]
+    if not complete:
+        raise RuntimeError("Нет полного среза остатков WB по всем четырём кабинетам")
+    snapshot = choose_wb_stock_snapshot(complete, report_date)
+    latest_seen = max(parse_db_date(row["date"]) for row in stock_days)
+    if latest_seen > snapshot["latest_date"]:
+        snapshot["latest_date"] = latest_seen
+        snapshot["fallback_used"] = True
+        snapshot["fallback_reason"] = "latest_snapshot_incomplete"
+    return {**snapshot, "account_count": len(WB_STOCK_ACCOUNT_IDS)}
+
+
+def wb_stock_by_sku_sql(stock_date, articles=None):
+    where = ""
+    if articles is not None:
+        ids = sorted({str(a) for a in articles if str(a).isascii() and str(a).isdigit()})
+        where = f" AND sku IN ({','.join(ids)})" if ids else " AND 1 = 0"
+    day = parse_db_date(stock_date).isoformat()
+    return f"""
+        SELECT CAST(sku AS CHAR) AS sku, SUM(COALESCE(fbo_amount, 0)) AS fbo_current
+        FROM mp.wb_core__stocks
+        WHERE {WB_STOCK_WHERE}
+          AND date_at = DATE('{day}'){where}
+        GROUP BY sku
+    """
 
 
 def resolve_pachca_user_mention(query, fallback):
@@ -666,16 +706,7 @@ def main():
         stock_num_sql = ",".join(sorted(s for s in stock_skus if s.isdigit()))
         if stock_num_sql:
             stock_snapshot = load_valid_wb_stock_snapshot(db)
-            stock_rows = db.query(
-                f"""
-                SELECT CAST(sku AS CHAR) AS sku, SUM(fbo) AS fbo_current
-                FROM dbt.mp_core__fbo_warehouse_all
-                WHERE mp = 'wb'
-                  AND date = '{stock_snapshot['date'].isoformat()}'
-                  AND CAST(sku AS UNSIGNED) IN ({stock_num_sql})
-                GROUP BY sku;
-                """
-            )
+            stock_rows = db.query(wb_stock_by_sku_sql(stock_snapshot["date"], stock_skus))
             rk_by_article = load_rk_by_article(db, stock_skus)
             ad_spend_by_article = load_ad_spend_by_article(db, stock_skus)
             orders_7d_by_article = load_orders_7d_by_article(db, stock_skus)

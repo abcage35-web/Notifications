@@ -7,22 +7,51 @@ from unittest import mock
 
 import send_pachca_report as sender
 import build_action_report as actions
+from wb_report_delivery import unping, verify_test_chat, TEST_CHAT_ID
 
 
 class StockSnapshotGuardTest(unittest.TestCase):
-    def test_loads_stock_snapshot_from_dbt_fbo_warehouse(self):
+    def test_loads_stock_snapshot_from_raw_wb_stock(self):
         db = mock.Mock()
         db.query.return_value = [
-            {"date": "2026-07-17", "total_fbo": 170_812, "positive_skus": 302}
+            {"date": "2026-07-17", "total_fbo": 170_812, "positive_skus": 302, "account_count": 4}
         ]
 
         snapshot = actions.fbo.load_valid_wb_stock_snapshot(db, date(2026, 7, 17))
 
         sql = db.query.call_args.args[0]
-        self.assertIn("dbt.mp_core__fbo_warehouse_all", sql)
-        self.assertIn("SUM(COALESCE(fbo, 0))", sql)
+        self.assertIn("mp.wb_core__stocks", sql)
+        self.assertIn("account_id IN (1, 2, 10, 11)", sql)
+        self.assertIn("SUM(COALESCE(fbo_amount, 0))", sql)
         self.assertNotIn("mp.mp_core__realtime_stocks_data", sql)
         self.assertEqual(snapshot["date"], date(2026, 7, 17))
+
+    def test_fallback_when_latest_day_misses_one_cabinet(self):
+        db = mock.Mock()
+        db.query.return_value = [
+            {"date": "2026-12-11", "total_fbo": 49_000, "positive_skus": 240, "account_count": 3},
+            {"date": "2026-12-10", "total_fbo": 55_000, "positive_skus": 260, "account_count": 4},
+        ]
+        snapshot = actions.fbo.load_valid_wb_stock_snapshot(db, date(2026, 12, 11))
+        self.assertEqual(snapshot["date"], date(2026, 12, 10))
+        self.assertEqual(snapshot["fallback_reason"], "latest_snapshot_incomplete")
+
+    def test_rejects_incomplete_snapshot_without_fallback(self):
+        db = mock.Mock()
+        db.query.return_value = [
+            {"date": "2026-12-11", "total_fbo": 49_000, "positive_skus": 240, "account_count": 3},
+        ]
+        with self.assertRaisesRegex(RuntimeError, "всем четырём кабинетам"):
+            actions.fbo.load_valid_wb_stock_snapshot(db, date(2026, 12, 11))
+
+    def test_sku_query_pins_same_source_scope_and_date(self):
+        sql = actions.fbo.wb_stock_by_sku_sql(date(2026, 12, 11), ["2345", "2345", "1234", "unsafe"])
+        self.assertIn("mp.wb_core__stocks", sql)
+        self.assertIn("account_id IN (1, 2, 10, 11)", sql)
+        self.assertIn("date_at = DATE('2026-12-11')", sql)
+        self.assertIn("sku IN (1234,2345)", sql)
+        self.assertIn("warehouse_id IN (-999999, -999998)", sql)
+        self.assertNotIn("unsafe", sql)
 
     def test_uses_current_healthy_snapshot(self):
         snapshot = actions.fbo.choose_wb_stock_snapshot(
@@ -82,7 +111,8 @@ class PachcaSendGuardTest(unittest.TestCase):
         }
         output = io.StringIO()
         with (
-            mock.patch.dict(os.environ, {"PACHCA_TOKEN": "token", "PACHCA_CHAT_ID": "123"}),
+            mock.patch.dict(os.environ, {"PACHCA_TOKEN": "token", "PACHCA_CHAT_ID": TEST_CHAT_ID}),
+            mock.patch.object(sender, "verify_test_chat", return_value=TEST_CHAT_ID),
             mock.patch.object(sender, "build_report", return_value=empty_report),
             mock.patch.object(sender, "upload_file") as upload_file,
             mock.patch.object(sender, "send_message") as send_message,
@@ -93,6 +123,30 @@ class PachcaSendGuardTest(unittest.TestCase):
         upload_file.assert_not_called()
         send_message.assert_not_called()
         self.assertIn('"status": "skipped"', output.getvalue())
+
+
+    def test_test_message_has_no_staff_mentions(self):
+        self.assertEqual(unping("@tester / <@123> / test@example.com"), "tester / сотрудник #123 / test@example.com")
+
+    def test_rejects_old_chat_before_api(self):
+        with mock.patch.dict(os.environ, {"PACHCA_CHAT_ID": "36815841"}):
+            with mock.patch("wb_report_delivery.requests.get") as get:
+                with self.assertRaisesRegex(RuntimeError, "разрешена только"):
+                    verify_test_chat("mock")
+        get.assert_not_called()
+
+    def test_verifies_exact_private_test_room(self):
+        with mock.patch.dict(os.environ, {"PACHCA_CHAT_ID": TEST_CHAT_ID}):
+            with mock.patch("wb_report_delivery.requests.get") as get:
+                get.return_value.json.return_value = {
+                    "data": {"id": int(TEST_CHAT_ID), "name": "Новая беседа", "personal": False,
+                             "archived": False, "public": False},
+                }
+                self.assertEqual(verify_test_chat("mock"), TEST_CHAT_ID)
+                get.return_value.json.return_value["data"]["name"] = "РК/цены"
+                with self.assertRaisesRegex(RuntimeError, "не подтвердил"):
+                    verify_test_chat("mock")
+
 
 
 if __name__ == "__main__":

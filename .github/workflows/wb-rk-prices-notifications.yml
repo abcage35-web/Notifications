@@ -1,10 +1,13 @@
 name: WB RK and Prices Notifications
 
 on:
+  push:
+    branches: [test/wb-notifications-20261211]
+    paths: ['.github/workflows/wb-rk-prices-notifications.yml']
   workflow_dispatch:
     inputs:
       pachca_chat_id:
-        description: "Optional Pachca chat id override for manual/backup runs"
+        description: "Optional: only the documented test chat ID is accepted"
         required: false
         type: string
       report_run_label:
@@ -22,6 +25,7 @@ concurrency:
 
 jobs:
   send-reports:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[test-wb-reports]')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -30,7 +34,7 @@ jobs:
       ABCAGE_ANALYZER_TOKEN: ${{ secrets.ABCAGE_ANALYZER_TOKEN }}
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
       PACHCA_TOKEN: ${{ secrets.PACHCA_TOKEN }}
-      REPORT_RUN_LABEL: ${{ inputs.report_run_label || '08:00 по МСК' }}
+      REPORT_RUN_LABEL: ${{ github.event_name == 'push' && 'тестовый прогон' || inputs.report_run_label || '08:00 по МСК' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -42,6 +46,7 @@ jobs:
         run: python -m pip install -r wb-fbo-supply-notifications/requirements.txt -r wb-action-notifications/requirements.txt
 
       - name: Test stock snapshot and Pachca send guards
+        id: guards
         working-directory: wb-action-notifications
         run: python -m unittest -v test_stock_snapshot_guard.py
 
@@ -50,29 +55,17 @@ jobs:
         continue-on-error: true
         working-directory: wb-fbo-supply-notifications
         env:
-          PACHCA_CHAT_ID: ${{ inputs.pachca_chat_id || secrets.PACHCA_CHAT_ID }}
+          PACHCA_CHAT_ID: ${{ inputs.pachca_chat_id || '39363429' }}
         run: python send_pachca_report.py
 
       - name: Send WB action report
         id: action_report
-        if: always()
+        if: "!cancelled() && steps.guards.outcome == 'success'"
         continue-on-error: true
         working-directory: wb-action-notifications
         env:
-          PACHCA_CHAT_ID: ${{ inputs.pachca_chat_id || secrets.PACHCA_CHAT_ID_ACTIONS || secrets.PACHCA_CHAT_ID || '39363429' }}
+          PACHCA_CHAT_ID: ${{ inputs.pachca_chat_id || '39363429' }}
         run: python send_pachca_report.py
-
-      - name: Upload generated reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: wb-rk-prices-notifications-report
-          path: |
-            wb-fbo-supply-notifications/pachca_fbo_supplies_sheet_*.md
-            wb-fbo-supply-notifications/pachca_fbo_supplies_sheet_*.json
-            wb-action-notifications/pachca_wb_actions_*.md
-            wb-action-notifications/pachca_wb_actions_*.json
-          if-no-files-found: ignore
 
       - name: Fail if any report failed
         if: always() && (steps.fbo_report.outcome == 'failure' || steps.action_report.outcome == 'failure')

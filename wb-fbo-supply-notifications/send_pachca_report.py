@@ -10,7 +10,8 @@ import requests
 
 
 ROOT = Path(__file__).resolve().parent
-PACHCA_API_BASE = "https://api.pachca.com/api/shared/v1"
+sys.path.insert(0, str(ROOT.parent))
+from wb_report_delivery import PACHCA_API_BASE, unping, verify_test_chat
 
 
 def required_env(name):
@@ -98,7 +99,7 @@ def create_thread(token, message_id):
 
 def main():
     token = required_env("PACHCA_TOKEN")
-    chat_id = required_env("PACHCA_CHAT_ID")
+    chat_id = verify_test_chat(token)
     report = build_report()
 
     md_path = Path(report["md"])
@@ -106,10 +107,10 @@ def main():
     thread_message_path = Path(report["thread_message"])
 
     file_payload = upload_file(token, md_path)
-    content = message_path.read_text(encoding="utf-8").strip()
+    content = unping(message_path.read_text(encoding="utf-8").strip())
     message_id = send_message(token, "discussion", chat_id, content, [file_payload])
 
-    thread_content = thread_message_path.read_text(encoding="utf-8").strip()
+    thread_content = unping(thread_message_path.read_text(encoding="utf-8").strip())
     thread_id = None
     if thread_content:
         thread_id = create_thread(token, message_id)
@@ -120,9 +121,6 @@ def main():
             {
                 "message_id": message_id,
                 "thread_id": thread_id,
-                "md": str(md_path),
-                "items": report.get("items"),
-                "unresolved": report.get("unresolved"),
             },
             ensure_ascii=False,
             indent=2,
