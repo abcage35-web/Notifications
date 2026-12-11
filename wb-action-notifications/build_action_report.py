@@ -123,12 +123,13 @@ def load_base_rows(db):
         SELECT CAST(card.sku AS CHAR) AS sku,
                MAX(card.short_name) AS name,
                MAX(card.object) AS category,
-               COALESCE(MAX(latest_stocks.fbo_current), 0) AS fbo
+               COALESCE(MAX(latest_stocks.fbo_current), 0) AS fbo,
+               COALESCE(MAX(latest_stocks.fbs_current), 0) AS fbs
         FROM mp.wb_core__card card
         JOIN latest_stocks
           ON latest_stocks.sku = CAST(card.sku AS CHAR)
         GROUP BY card.sku
-        HAVING fbo > 0;
+        HAVING fbo + fbs > 0;
         """
     )
     items = {
@@ -137,6 +138,7 @@ def load_base_rows(db):
             "name": row.get("name") or "-",
             "category": row.get("category") or "-",
             "fbo": int(float(row.get("fbo") or 0)),
+            "fbs": int(float(row.get("fbs") or 0)),
         }
         for row in rows
     }
@@ -148,75 +150,8 @@ def load_base_rows(db):
     return items, stock_snapshot
 
 
-def load_ad_spend_3d_excluding_today(db, articles):
-    article_num_sql = ",".join(sorted(str(a) for a in articles if str(a).isdigit()))
-    if not article_num_sql:
-        return {}
-    spend_from = START - timedelta(days=3)
-    spend_to = START - timedelta(days=1)
-    rows = db.query(
-        f"""
-        SELECT CAST(sku AS CHAR) AS sku, ROUND(SUM(consumptions), 0) AS spend
-        FROM mp.wb_core__campaign_stat_daily_sku
-        WHERE CAST(sku AS UNSIGNED) IN ({article_num_sql})
-          AND DATE(date_at) BETWEEN DATE('{spend_from.isoformat()}')
-                                AND DATE('{spend_to.isoformat()}')
-        GROUP BY sku;
-        """
-    )
-    return {str(row.get("sku")): int(float(row.get("spend") or 0)) for row in rows}
-
-
-def load_ad_spend_yesterday_by_article(db, articles):
-    article_num_sql = ",".join(sorted(str(a) for a in articles if str(a).isdigit()))
-    if not article_num_sql:
-        return {}
-    yesterday = START - timedelta(days=1)
-    rows = db.query(
-        f"""
-        SELECT CAST(sku AS CHAR) AS sku, ROUND(SUM(consumptions), 0) AS spend
-        FROM mp.wb_core__campaign_stat_daily_sku
-        WHERE CAST(sku AS UNSIGNED) IN ({article_num_sql})
-          AND DATE(date_at) = DATE('{yesterday.isoformat()}')
-        GROUP BY sku;
-        """
-    )
-    return {str(row.get("sku")): int(float(row.get("spend") or 0)) for row in rows}
-
-
 def load_orders_3d_excluding_today(db, articles):
-    article_num_sql = ",".join(sorted(str(a) for a in articles if str(a).isdigit()))
-    if not article_num_sql:
-        return {}
-    orders_from = START - timedelta(days=3)
-    orders_to = START - timedelta(days=1)
-    rows = db.query(
-        f"""
-        SELECT CAST(sku AS CHAR) AS sku,
-               COUNT(*) AS orders_3d,
-               ROUND(SUM(order_price), 0) AS revenue_3d
-        FROM (
-            SELECT sku,
-                   COALESCE(NULLIF(srid, ''), order_number) AS order_key,
-                   MAX(order_price) AS order_price
-            FROM mp.wb_core__order
-            WHERE CAST(sku AS UNSIGNED) IN ({article_num_sql})
-              AND order_date >= DATE('{orders_from.isoformat()}')
-              AND order_date < DATE('{orders_to.isoformat()}') + INTERVAL 1 DAY
-              AND COALESCE(is_cancel, 0) = 0
-            GROUP BY sku, order_key
-        ) dedup_orders
-        GROUP BY sku;
-        """
-    )
-    result = {}
-    for row in rows:
-        sku = str(row.get("sku"))
-        result[sku] = {
-            "orders_3d_excl_today": int(row.get("orders_3d") or 0),
-            "revenue_3d_excl_today": float(row.get("revenue_3d") or 0),
-        }
-    return result
+    return fbo.load_orders_closed_3d(db, articles)
 
 
 def load_nearest_supplies():
@@ -251,11 +186,8 @@ def enrich_items():
         items, stock_snapshot = load_base_rows(db)
         articles = set(items)
         rk_by_article = fbo.load_rk_by_article(db, articles)
-        ad_spend_by_article = fbo.load_ad_spend_by_article(db, articles)
-        ad_spend_excl_by_article = load_ad_spend_3d_excluding_today(db, articles)
-        ad_spend_yesterday_by_article = load_ad_spend_yesterday_by_article(db, articles)
+        ad_metrics = fbo.load_closed_ad_metrics(db, articles)
         orders_7d_by_article = fbo.load_orders_7d_by_article(db, articles)
-        orders_3d_by_article = load_orders_3d_excluding_today(db, articles)
         price_by_article = fbo.load_price_by_article(db, articles)
         wb_metrics_by_article = fbo.load_wb_card_metrics_by_article(articles, db)
     finally:
@@ -269,12 +201,8 @@ def enrich_items():
         info["rk_created"] = bool(rk_info.get("rk_created"))
         info["rk_count"] = int(rk_info.get("rk_count") or 0)
         info["rk_campaign_ids"] = rk_info.get("rk_campaign_ids", "")
-        info["ad_spend_3d"] = ad_spend_by_article.get(article, 0)
-        info["ad_spend_3d_excl_today"] = ad_spend_excl_by_article.get(article, 0)
-        info["ad_spend_yesterday"] = ad_spend_yesterday_by_article.get(article, 0)
-        order_stats = orders_3d_by_article.get(article, {})
-        info["orders_3d_excl_today"] = int(order_stats.get("orders_3d_excl_today") or 0)
-        info["revenue_3d_excl_today"] = float(order_stats.get("revenue_3d_excl_today") or 0)
+        info.update(ad_metrics.get(article, {}))
+        info["stock_total"] = fbo.stock_total(info)
         info["orders_7d"] = orders_7d_by_article.get(article, 0)
         metrics = wb_metrics_by_article.get(article, {})
         info["card_metrics_verified"] = bool(metrics.get("card_metrics_verified"))
@@ -288,14 +216,7 @@ def enrich_items():
         info["manager"] = manager_by_article.get(article, "-")
         info["nearest_supply"] = nearest_supplies.get(article)
 
-        orders_3d = int(info["orders_3d_excl_today"])
-        info["turnover_3d"] = None
-        if orders_3d > 0:
-            info["turnover_3d"] = info["fbo"] / (orders_3d / 3)
-        revenue_3d = float(info["revenue_3d_excl_today"] or 0)
-        info["drr_3d_excl_today"] = (
-            float(info["ad_spend_3d_excl_today"] or 0) / revenue_3d * 100 if revenue_3d > 0 else 0
-        )
+        info["turnover_3d"] = fbo.turnover_days(info, int(info.get("orders_3d_excl_today") or 0))
 
     return items, stock_snapshot
 
@@ -356,7 +277,7 @@ def is_disable_rk_action(info):
 
 
 def message_item_line(action, info):
-    base = f"• {code_value(info['article'])} / FBO: {code_value(int(info.get('fbo') or 0))}"
+    base = f"• {code_value(info['article'])} / FBO + FBS: {code_value(fbo.stock_fbo_fbs(info))}"
     if action == "price":
         return f"{base} / Цена: {price_message_label(info)} / {info['name']} {message_manager_label(info)}"
     if action == "bzo":
@@ -365,20 +286,17 @@ def message_item_line(action, info):
             f"{info['name']} {bzo_message_recipient_label(info)}"
         )
     if action == "create_rk":
-        return f"{base} / Траты (3д): {code_value(rub(info.get('ad_spend_3d')))} / {info['name']}"
+        return f"{base} / {fbo.closed_ad_inline(info)} / {info['name']}"
     if action == "check_rk":
         return (
             f"{base} / Обор-сть (3д): {code_value(number(info.get('turnover_3d')) + ' д')} / "
-            f"Траты (3д): {code_value(rub(info.get('ad_spend_3d')))} / "
-            f"ДРР (3д): {code_value(pct(info.get('drr_3d_excl_today')))} / "
+            f"{fbo.closed_ad_inline(info)} / "
             f"{info['name']}"
         )
     if action == "disable_rk":
         return (
             f"{base} / Обор-сть (3д): {code_value(number(info.get('turnover_3d')) + ' д')} / "
-            f"Траты (3д): {code_value(rub(info.get('ad_spend_3d_excl_today')))} / "
-            f"Траты (вчера): {code_value(rub(info.get('ad_spend_yesterday')))} / "
-            f"ДРР (3д): {code_value(pct(info.get('drr_3d_excl_today')))} / "
+            f"{fbo.closed_ad_inline(info)} / "
             f"Ближайшая поставка: {code_value(nearest_supply_label(info))} / "
             f"{info['name']}"
         )
@@ -415,11 +333,11 @@ def md_action_label(action):
 def table_row(action, info):
     return (
         f"| {article_md(info['article'])} | {md_cell(info['name'])} | {md_cell(info['category'])} | "
-        f"{int(info.get('fbo') or 0)} | {md_action_label(action)} | {price_spp_label(info)} | "
+        f"{fbo.stock_fbo_fbs(info)} | {md_action_label(action)} | {price_spp_label(info)} | "
         f"{reviews_rating_label(info)} | {bzo_label(info)} | {int(info.get('orders_7d') or 0)} | "
-        f"{'да' if info.get('rk_created') else 'нет'} | {rub(info.get('ad_spend_3d'))} | "
+        f"{'да' if info.get('rk_created') else 'нет'} | "
         f"{number(info.get('turnover_3d')) if info.get('turnover_3d') is not None else '-'} | "
-        f"{rub(info.get('ad_spend_3d_excl_today'))} | {pct(info.get('drr_3d_excl_today'))} | "
+        f"{' | '.join(fbo.closed_ad_values(info))} | "
         f"{nearest_supply_label(info)} | {md_cell(info.get('manager') or '-')} |"
     )
 
@@ -471,30 +389,28 @@ def build_outputs(items, stock_snapshot):
         f"- Создать РК: FBO >= {ACTION_MIN_FBO}, нет неархивной РК.",
         f"- Проверить активность РК: FBO >= {ACTION_MIN_FBO}, РК есть, траты (3д) < {RK_LOW_SPEND_THRESHOLD} руб., оборачиваемость > 30д.",
         "  - Временное условие: категория `Колготки` исключается из сообщения и Markdown-таблицы.",
-        f"- Выключить РК: оборачиваемость 3 полных дней < 5д, траты (3д) > 3 000 руб. или ДРР (3д) > 4%, траты (вчера) >= {RK_DISABLE_YESTERDAY_SPEND_THRESHOLD} руб., ближайшая поставка через 5+ дней или отсутствует.",
+        f"- Выключить РК: оборачиваемость FBO + FBS за 3 полных дня < 5д, траты (3д) > 3 000 руб. или ДРР (3д) > 4%, траты (вчера) >= {RK_DISABLE_YESTERDAY_SPEND_THRESHOLD} руб., ближайшая поставка через 5+ дней или отсутствует.",
         "",
     ]
 
     total_action_rows = 0
-    header = "| Артикул ВБ | Название товара | Категория | FBO | Действие | Цена / СПП | Отзывы и рейтинг | БЗО | Заказы (7д) | Наличие кампании РК | Траты (3д) | Оборачиваемость (3д) | Траты РК (3д без сегодня) | ДРР (3д без сегодня) | Ближайшая поставка FBO | Менеджер |"
-    divider = "|---:|---|---|---:|---|---|---|---|---:|---|---:|---:|---:|---:|---|---|"
+    header = "| Артикул ВБ | Название товара | Категория | FBO + FBS | Действие | Цена / СПП | Отзывы и рейтинг | БЗО | Заказы (7д) | Наличие кампании РК | Оборачиваемость FBO + FBS (3д) | Траты вчера | ДРР вчера | Траты 3 дня | ДРР 3 дня | Ближайшая поставка FBO | Менеджер |"
+    divider = "|" + "|".join("---" for _ in header.strip("|").split("|")) + "|"
 
     for key, title, rows in segments:
         md_lines.append(f"## {title}")
         md_lines.append("")
         if rows:
-            message_lines.append(f"**{title}:**")
             md_lines.append(header)
             md_lines.append(divider)
             for item in rows:
                 total_action_rows += 1
                 md_lines.append(table_row(key, item))
-            if key == "check_rk":
-                message_lines.extend(check_rk_message_lines(rows))
-            else:
+            if key != "check_rk":
+                message_lines.append(f"**{title}:**")
                 for item in rows:
                     message_lines.append(message_item_line(key, item))
-            message_lines.append("")
+                message_lines.append("")
             md_lines.append("")
         else:
             md_lines.append("_Нет товаров под условия._")

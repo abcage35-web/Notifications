@@ -114,7 +114,7 @@ def load_valid_wb_stock_snapshot(db, report_date=None):
         SELECT date_at AS date,
                SUM(COALESCE(fbo_amount, 0)) AS total_fbo,
                COUNT(DISTINCT CASE WHEN COALESCE(fbo_amount, 0) > 0 THEN sku END) AS positive_skus,
-               COUNT(DISTINCT CASE WHEN fbo_amount IS NOT NULL THEN account_id END) AS account_count
+               COUNT(DISTINCT CASE WHEN fbo_amount IS NOT NULL AND fbs_amount IS NOT NULL THEN account_id END) AS account_count
         FROM mp.wb_core__stocks
         WHERE {WB_STOCK_WHERE}
           AND date_at >= DATE('{report_date.isoformat()}') - INTERVAL {STOCK_LOOKBACK_DAYS} DAY
@@ -145,7 +145,8 @@ def wb_stock_by_sku_sql(stock_date, articles=None):
         where = f" AND sku IN ({','.join(ids)})" if ids else " AND 1 = 0"
     day = parse_db_date(stock_date).isoformat()
     return f"""
-        SELECT CAST(sku AS CHAR) AS sku, SUM(COALESCE(fbo_amount, 0)) AS fbo_current
+        SELECT CAST(sku AS CHAR) AS sku, SUM(COALESCE(fbo_amount, 0)) AS fbo_current,
+                   SUM(COALESCE(fbs_amount, 0)) AS fbs_current
         FROM mp.wb_core__stocks
         WHERE {WB_STOCK_WHERE}
           AND date_at = DATE('{day}'){where}
@@ -492,6 +493,107 @@ def load_ad_spend_by_article(db, articles):
     return {str(row.get("sku")): int(float(row.get("spend") or 0)) for row in rows}
 
 
+def stock_total(info):
+    return int(info.get("fbo") or 0) + int(info.get("fbs") or 0)
+
+
+def stock_fbo_fbs(info):
+    return f"{int(info.get('fbo') or 0)} + {int(info.get('fbs') or 0)} = {stock_total(info)}"
+
+
+def turnover_days(info, orders):
+    return stock_total(info) / (orders / 3) if orders else None
+
+
+def drr_percent(spend, revenue):
+    return float(spend or 0) / float(revenue) * 100 if revenue and float(revenue) > 0 else None
+
+
+def drr_label(value):
+    return f"{float(value):.1f}%".replace(".", ",") if value is not None else "—"
+
+
+def load_orders_closed_3d(db, articles):
+    numeric = ",".join(sorted({str(a) for a in articles if str(a).isascii() and str(a).isdigit()}))
+    if not numeric:
+        return {}
+    day = START.isoformat()
+    rows = db.query(f"""
+        SELECT CAST(sku AS CHAR) AS sku, COUNT(*) AS orders_3d,
+               COALESCE(SUM(order_price), 0) AS revenue_3d,
+               COALESCE(SUM(price_yesterday), 0) AS revenue_yesterday
+        FROM (
+            SELECT sku, COALESCE(NULLIF(srid, ''), order_number) AS order_key,
+                   MAX(order_price) AS order_price,
+                   MAX(CASE WHEN order_date >= DATE('{day}') - INTERVAL 1 DAY
+                            THEN order_price END) AS price_yesterday
+            FROM mp.wb_core__order
+            WHERE sku IN ({numeric})
+              AND order_date >= DATE('{day}') - INTERVAL 3 DAY
+              AND order_date < DATE('{day}')
+              AND COALESCE(is_cancel, 0) = 0
+            GROUP BY sku, order_key
+        ) dedup_orders
+        GROUP BY sku
+    """)
+    return {str(r["sku"]): {
+        "orders_3d_excl_today": int(r.get("orders_3d") or 0),
+        "revenue_3d_excl_today": float(r.get("revenue_3d") or 0),
+        "revenue_yesterday": float(r.get("revenue_yesterday") or 0),
+    } for r in rows}
+
+
+def load_closed_ad_metrics(db, articles):
+    numeric = ",".join(sorted({str(a) for a in articles if str(a).isascii() and str(a).isdigit()}))
+    if not numeric:
+        return {}
+    day = START.isoformat()
+    rows = db.query(f"""
+        SELECT CAST(sku AS CHAR) AS sku, COALESCE(SUM(consumptions), 0) AS spent_3d,
+               COALESCE(SUM(CASE WHEN date_at >= DATE('{day}') - INTERVAL 1 DAY
+                                 THEN consumptions END), 0) AS spent_yesterday
+        FROM mp.wb_core__campaign_stat_daily_sku
+        WHERE sku IN ({numeric}) AND date_at >= DATE('{day}') - INTERVAL 3 DAY
+          AND date_at < DATE('{day}')
+        GROUP BY sku
+    """)
+    by_sku = {str(row["sku"]): row for row in rows}
+    orders = load_orders_closed_3d(db, articles)
+    result = {}
+    for article in {str(a) for a in articles}:
+        expense = by_sku.get(article, {})
+        order = orders.get(article, {})
+        yesterday = float(expense.get("spent_yesterday") or 0)
+        closed = float(expense.get("spent_3d") or 0)
+        result[article] = {
+            **order,
+            "ad_spend_yesterday": yesterday,
+            "drr_yesterday": drr_percent(yesterday, order.get("revenue_yesterday")),
+            "ad_spend_3d": closed,
+            "ad_spend_3d_excl_today": closed,
+            "drr_3d_excl_today": drr_percent(closed, order.get("revenue_3d_excl_today")),
+        }
+    return result
+
+
+def report_rub(value):
+    return f"{int(round(float(value or 0))):,}".replace(",", " ") + " ₽"
+
+
+def closed_ad_values(info):
+    return (
+        report_rub(info.get("ad_spend_yesterday")), drr_label(info.get("drr_yesterday")),
+        report_rub(info.get("ad_spend_3d_excl_today")), drr_label(info.get("drr_3d_excl_today")),
+    )
+
+
+CLOSED_AD_LABELS = ("Траты вчера", "ДРР вчера", "Траты 3 дня", "ДРР 3 дня")
+
+
+def closed_ad_inline(info):
+    return " / ".join(f"{title}: `{value}`" for title, value in zip(CLOSED_AD_LABELS, closed_ad_values(info)))
+
+
 def load_orders_7d_by_article(db, articles):
     article_num_sql = ",".join(sorted(str(a) for a in articles if str(a).isdigit()))
     if not article_num_sql:
@@ -671,14 +773,14 @@ def main():
             stock_snapshot = load_valid_wb_stock_snapshot(db)
             stock_rows = db.query(wb_stock_by_sku_sql(stock_snapshot["date"], stock_skus))
             rk_by_article = load_rk_by_article(db, stock_skus)
-            ad_spend_by_article = load_ad_spend_by_article(db, stock_skus)
+            ad_metrics = load_closed_ad_metrics(db, stock_skus)
             orders_7d_by_article = load_orders_7d_by_article(db, stock_skus)
             price_by_article = load_price_by_article(db, stock_skus)
             wb_card_metrics_by_article = load_wb_card_metrics_by_article(stock_skus, db)
         else:
             stock_rows = []
             rk_by_article = {}
-            ad_spend_by_article = {}
+            ad_metrics = {}
             orders_7d_by_article = {}
             price_by_article = {}
             wb_card_metrics_by_article = {}
@@ -687,7 +789,9 @@ def main():
 
     by_barcode = {str(r.get("barcode")): r for r in card_rows if r.get("barcode")}
     by_sku = {str(r.get("sku")): r for r in card_rows if r.get("sku") is not None}
-    stocks = {str(r.get("sku")): int(float(r.get("fbo_current") or 0)) for r in stock_rows}
+    stocks = {str(r.get("sku")): (
+        int(float(r.get("fbo_current") or 0)), int(float(r.get("fbs_current") or 0))
+    ) for r in stock_rows}
     manager_by_article = load_manager_by_article()
 
     grouped = defaultdict(
@@ -697,6 +801,7 @@ def main():
             "category": "-",
             "manager": "-",
             "fbo": 0,
+            "fbs": 0,
             "rk_created": False,
             "rk_count": 0,
             "rk_campaign_ids": "",
@@ -728,12 +833,13 @@ def main():
         grouped[key]["name"] = name
         grouped[key]["category"] = category
         grouped[key]["manager"] = manager_by_article.get(article, "-")
-        grouped[key]["fbo"] = stocks.get(article, 0)
+        grouped[key]["fbo"], grouped[key]["fbs"] = stocks.get(article, (0, 0))
         rk_info = rk_by_article.get(article, {})
         grouped[key]["rk_created"] = bool(rk_info.get("rk_created"))
         grouped[key]["rk_count"] = int(rk_info.get("rk_count") or 0)
         grouped[key]["rk_campaign_ids"] = rk_info.get("rk_campaign_ids", "")
-        grouped[key]["ad_spend_3d"] = ad_spend_by_article.get(article, 0)
+        grouped[key].update(ad_metrics.get(article, {}))
+        grouped[key]["stock_total"] = stock_total(grouped[key])
         wb_metrics = wb_card_metrics_by_article.get(article, {})
         grouped[key]["card_metrics_verified"] = bool(wb_metrics.get("card_metrics_verified"))
         grouped[key]["feedback_points"] = wb_metrics.get("feedback_points")
@@ -850,11 +956,7 @@ def main():
             )
         if has_action_stock(info) and not info.get("rk_created"):
             recommendations.append(
-                f"РК: **{underline_text('СОЗДАТЬ РК')}** (*траты 3д: {rub(info.get('ad_spend_3d'))}*)"
-            )
-        elif has_action_stock(info) and include_rk_activity and float(info.get("ad_spend_3d") or 0) < 3000:
-            recommendations.append(
-                f"РК: **ПРОВЕРИТЬ АКТИВНОСТЬ РК** (*траты 3д: {rub(info.get('ad_spend_3d'))}*)"
+                f"РК: **{underline_text('СОЗДАТЬ РК')}** / {closed_ad_inline(info)}"
             )
         return recommendations
 
@@ -880,15 +982,15 @@ def main():
         if not day_items:
             lines.append("_Нет строк в источнике._")
         else:
-            lines.append("| Поставка | Артикул ВБ | Название товара | Категория | Действие | Наличие кампании РК | Траты (3д) | Отзывы и рейтинг | БЗО | Заказы (7д) | Цена / СПП | Менеджер |")
-            lines.append("|---|---:|---|---|---|---|---:|---|---|---:|---|---|")
+            lines.append("| Поставка | FBO + FBS | Артикул ВБ | Название товара | Категория | Действие | Наличие кампании РК | Траты вчера | ДРР вчера | Траты 3 дня | ДРР 3 дня | Отзывы и рейтинг | БЗО | Заказы (7д) | Цена / СПП | Менеджер |")
+            lines.append("|---|---:|---:|---|---|---|---|---:|---:|---:|---:|---|---|---:|---|---|")
             for article, info in sorted(day_items, key=lambda x: (-x[1]["qty"], str(x[0]))):
                 if d == START:
                     supply = f"`{info['fbo']}` (`+{info['qty']}`)"
                 else:
                     supply = f"`{info['fbo']}` -> `+{info['qty']}`"
                 lines.append(
-                    f"| {supply} | {article_md(article)} | {md_cell(info['name'])} | {md_cell(info['category'])} | {action_label(info, needs_price_action(offset, info), offset == 0)} | {rk_created_label(info)} | {rub(info.get('ad_spend_3d'))} | {reviews_rating_label(info)} | {bzo_label(info)} | {int(info.get('orders_7d') or 0)} | {price_spp_label(info)} | {md_cell(info['manager'])} |"
+                    f"| {supply} | {stock_fbo_fbs(info)} | {article_md(article)} | {md_cell(info['name'])} | {md_cell(info['category'])} | {action_label(info, needs_price_action(offset, info), offset == 0)} | {rk_created_label(info)} | {' | '.join(closed_ad_values(info))} | {reviews_rating_label(info)} | {bzo_label(info)} | {int(info.get('orders_7d') or 0)} | {price_spp_label(info)} | {md_cell(info['manager'])} |"
                 )
         lines.append("")
 
@@ -928,7 +1030,7 @@ def main():
                 else f"`{info['fbo']}` -> `+{info['qty']}`"
             )
             action_lines.append(
-                f"{supply} / `{article}` / {info['name']}"
+                f"{supply} / FBO + FBS: `{stock_fbo_fbs(info)}` / `{article}` / {info['name']}"
             )
             for recommendation in message_recommendations(info, needs_price_action(offset, info), offset == 0):
                 action_lines.append(f"↳ {recommendation}")
@@ -960,12 +1062,12 @@ def main():
                 continue
             summary_lines.append(f"### {block_title}")
             summary_lines.append("")
-            summary_lines.append("| Поставка | Артикул ВБ | Название товара | Категория | Действие | Наличие кампании РК | Траты (3д) | Отзывы и рейтинг | БЗО | Заказы (7д) | Цена / СПП | Менеджер |")
-            summary_lines.append("|---|---:|---|---|---|---|---:|---|---|---:|---|---|")
+            summary_lines.append("| Поставка | FBO + FBS | Артикул ВБ | Название товара | Категория | Действие | Наличие кампании РК | Траты вчера | ДРР вчера | Траты 3 дня | ДРР 3 дня | Отзывы и рейтинг | БЗО | Заказы (7д) | Цена / СПП | Менеджер |")
+            summary_lines.append("|---|---:|---:|---|---|---|---|---:|---:|---:|---:|---|---|---:|---|---|")
             for item in block_items:
                 item_offset = int(item.get("offset") or 0)
                 summary_lines.append(
-                    f"| {item['supply']} | {article_md(item['article'])} | {md_cell(item['name'])} | {md_cell(item['category'])} | {action_label(item, needs_price_action(item_offset, item), item_offset == 0)} | {rk_created_label(item)} | {rub(item.get('ad_spend_3d'))} | {reviews_rating_label(item)} | {bzo_label(item)} | {int(item.get('orders_7d') or 0)} | {price_spp_label(item)} | {md_cell(item['manager'])} |"
+                    f"| {item['supply']} | {stock_fbo_fbs(item)} | {article_md(item['article'])} | {md_cell(item['name'])} | {md_cell(item['category'])} | {action_label(item, needs_price_action(item_offset, item), item_offset == 0)} | {rk_created_label(item)} | {' | '.join(closed_ad_values(item))} | {reviews_rating_label(item)} | {bzo_label(item)} | {int(item.get('orders_7d') or 0)} | {price_spp_label(item)} | {md_cell(item['manager'])} |"
                 )
             summary_lines.append("")
     else:

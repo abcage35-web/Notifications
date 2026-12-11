@@ -34,7 +34,7 @@ jobs:
       ABCAGE_ANALYZER_TOKEN: ${{ secrets.ABCAGE_ANALYZER_TOKEN }}
       GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
       PACHCA_TOKEN: ${{ secrets.PACHCA_TOKEN }}
-      REPORT_RUN_LABEL: ${{ github.event_name == 'push' && 'тестовый прогон без тегов' || inputs.report_run_label || '08:00 по МСК' }}
+      REPORT_RUN_LABEL: ${{ github.event_name == 'push' && 'тестовый прогон FBO + FBS' || inputs.report_run_label || '08:00 по МСК' }}
     steps:
       - uses: actions/checkout@v4
 

@@ -196,5 +196,29 @@ class PachcaSendGuardTest(unittest.TestCase):
         self.assertIn("Менеджер", actions.table_row("create_rk", row))
 
 
+    def test_combined_stock_and_turnover(self):
+        both = {"fbo": 1, "fbs": 1}
+        self.assertEqual(actions.fbo.stock_fbo_fbs(both), "1 + 1 = 2")
+        self.assertEqual(actions.fbo.turnover_days(both, 3), 2)
+        self.assertIsNone(actions.fbo.turnover_days(both, 0))
+        self.assertIn("fbs_current", actions.fbo.wb_stock_by_sku_sql(date(2026, 12, 11)))
+
+    def test_drr_periods_are_aligned_and_displayed_in_order(self):
+        db = mock.Mock()
+        db.query.side_effect = [
+            [{"sku": "123", "spent_yesterday": 100, "spent_3d": 300}],
+            [{"sku": "123", "revenue_yesterday": 1000, "revenue_3d": 2000, "orders_3d": 3}],
+        ]
+        row = actions.fbo.load_closed_ad_metrics(db, {"123"})["123"]
+        self.assertEqual(row["drr_yesterday"], 10)
+        self.assertEqual(row["drr_3d_excl_today"], 15)
+        self.assertEqual(actions.fbo.closed_ad_values(row), ("100 ₽", "10,0%", "300 ₽", "15,0%"))
+        self.assertIsNone(actions.fbo.drr_percent(100, 0))
+        rendered = actions.message_item_line("disable_rk", {**row, "article": "123", "name": "Товар", "fbo": 1, "fbs": 1})
+        labels = actions.fbo.CLOSED_AD_LABELS
+        self.assertEqual(sorted(rendered.index(name) for name in labels), [rendered.index(name) for name in labels])
+        self.assertIn("FBO + FBS: `1 + 1 = 2`", rendered)
+
+
 if __name__ == "__main__":
     unittest.main()
