@@ -49,7 +49,7 @@
 - `mp.wb_core__card` и `mp.vw_mp_core__card_all` - артикул, название, категория, юрлицо/IP.
 - `mp.mp_core__sales_plan` - план продаж, плановая цена, плановый ДРР.
 - `dbt.mp_core__realtime_full_new` - финансовая выручка и маржа для расчетной маржи после РК; ключи `date + account_id + sku` берутся прямо из витрины, без обязательного сопоставления с `mp.wb_core__card`.
-- Google Sheet ответственных маркетологов через shared helper из `wb-fbo-supply-notifications`.
+- Google Sheet ответственных маркетологов через локальный `marketer_assignments.py`. Утренние отчёты FBO и действий этот справочник не используют.
 
 ## Логика периода
 

@@ -11,12 +11,13 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from marketer_assignments import load_marketer_by_article
+
 
 ROOT = Path(__file__).resolve().parent
 FBO_ROOT = ROOT.parent / "wb-fbo-supply-notifications"
 sys.path.insert(0, str(FBO_ROOT))
 
-from build_sheet_supplies_md import load_marketer_by_article  # noqa: E402
 from custom_wb_fbo_supplies import McpSql  # noqa: E402
 
 
