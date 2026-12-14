@@ -9,7 +9,6 @@ The Worker does not build or send the Pachca report itself. It only calls GitHub
 - FBO workflow: `.github/workflows/wb-fbo-supply-notifications.yml`
 - actions workflow: `.github/workflows/wb-action-notifications.yml`
 - marketing workflow: `.github/workflows/wb-marketing-notifications.yml`
-- XWAY bidder limit workflow: `.github/workflows/xway-limit-notifications.yml`
 - WB articles report workflow: `.github/workflows/wb-articles-report-notifications.yml`
 - ref: `main`
 
@@ -23,7 +22,6 @@ Cloudflare cron:
 
 ```text
 0 5 * * * - combined RK/prices reports, 08:00 MSK: FBO first, actions second
-30 5 * * MON - XWAY bidder limit report, Monday 08:30 MSK
 0 6 * * * - WB articles report, 09:00 MSK
 ```
 
@@ -100,7 +98,6 @@ Supported command text:
 /фбо_уведомление
 /действия_уведомление
 /контент_уведомление
-/биддер_уведомление
 /отчет_уведомление
 ```
 

@@ -34,14 +34,6 @@ const REPORTS = {
     defaultRunLabel: "ручной запуск",
     cron: "",
   },
-  xway_limits: {
-    key: "xway_limits",
-    command: "/биддер_уведомление",
-    workflowEnv: "GITHUB_XWAY_LIMIT_WORKFLOW_ID",
-    defaultWorkflowId: "xway-limit-notifications.yml",
-    defaultRunLabel: "08:30 по МСК",
-    cron: "30 5 * * MON",
-  },
   report: {
     key: "report",
     command: "/отчет_уведомление",
@@ -156,8 +148,13 @@ function normalizeCommandText(text) {
   return normalized.replace(/^@\S+\s+/, "").trim();
 }
 
+const RETIRED_REPORTS = new Set(["bidder", "bid", "limits", "xway_limits", "xway", "xway-limit-notifications.yml"]);
+
 function reportByKey(reportKey) {
   const normalized = String(reportKey || "").trim().toLowerCase();
+  if (RETIRED_REPORTS.has(normalized)) {
+    return null;
+  }
   const aliases = {
     action: "actions",
     actions: "actions",
@@ -171,12 +168,6 @@ function reportByKey(reportKey) {
     content: "marketing",
     marketing: "marketing",
     "wb-marketing-notifications.yml": "marketing",
-    bidder: "xway_limits",
-    bid: "xway_limits",
-    limits: "xway_limits",
-    xway_limits: "xway_limits",
-    xway: "xway_limits",
-    "xway-limit-notifications.yml": "xway_limits",
     report: "report",
     reports: "report",
     marketer_report: "report",
@@ -217,6 +208,9 @@ function workflowIdForReport(env, report) {
 
 async function dispatchWorkflow(env, source, inputs = {}, reportKey = "fbo") {
   const report = reportByKey(reportKey);
+  if (!report) {
+    throw new Error("report retired");
+  }
   const owner = requireEnv(env, "GITHUB_OWNER");
   const repo = requireEnv(env, "GITHUB_REPO");
   const workflowId = workflowIdForReport(env, report);
@@ -294,6 +288,9 @@ export default {
       try {
         const payload = await readJson(request);
         const report = reportByPayload(payload, url);
+        if (!report) {
+          return jsonResponse({ ok: false, error: "report retired" }, 410);
+        }
         const pachcaChatId = pickFirstString(payload.pachca_chat_id, payload.chat_id);
         const reportRunLabel = pickFirstString(payload.report_run_label, "ручной запуск");
         const result = await dispatchWorkflow(env, "manual-http", {
