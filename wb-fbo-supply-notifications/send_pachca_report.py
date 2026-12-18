@@ -5,13 +5,16 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent))
-from wb_report_delivery import PACHCA_API_BASE, find_same_message, unping, verify_test_chat, verify_written_message
+from wb_report_delivery import PACHCA_API_BASE, unping, verify_test_chat, verify_written_message
+
+from fbo_receipt import attachment_verified, edition_attachment, find_fbo_receipt
 
 
 def required_env(name):
@@ -39,14 +42,13 @@ def build_report():
     return json.loads(completed.stdout)
 
 
-def upload_file(token, file_path):
+def upload_file(token, file_path, file_name, key_name):
     headers = {"Authorization": f"Bearer {token}"}
     upload_response = requests.post(f"{PACHCA_API_BASE}/uploads", headers=headers, timeout=30)
     upload_response.raise_for_status()
     upload = upload_response.json()
 
-    file_name = file_path.name
-    file_key = upload["key"].replace("${filename}", file_name)
+    file_key = upload["key"].replace("${filename}", key_name)
     fields = {key: value for key, value in upload.items() if key != "direct_url"}
     fields["key"] = file_key
     content_type = mimetypes.guess_type(file_name)[0] or "text/markdown"
@@ -107,14 +109,17 @@ def main():
     thread_message_path = Path(report["thread_message"])
 
     content = unping(message_path.read_text(encoding="utf-8").strip())
-    previous = find_same_message(token, chat_id, content)
+    report_day, filename, key_name = edition_attachment(md_path)
+    timezone = ZoneInfo(os.getenv("REPORT_TZ", "Asia/Tbilisi"))
+    previous = find_fbo_receipt(token, chat_id, content, report_day, timezone, filename, key_name)
     if previous:
-        verify_written_message(token, chat_id, previous)
         print(json.dumps({"status": "already_delivered", "message_id": previous}, ensure_ascii=False))
         return
-    file_payload = upload_file(token, md_path)
+    file_payload = upload_file(token, md_path, filename, key_name)
     message_id = send_message(token, "discussion", chat_id, content, [file_payload])
-    verify_written_message(token, chat_id, message_id)
+    receipt = verify_written_message(token, chat_id, message_id)
+    if not attachment_verified(receipt, filename, key_name):
+        raise RuntimeError("Pachca did not confirm today's FBO attachment; do not replay blindly")
 
     thread_content = unping(thread_message_path.read_text(encoding="utf-8").strip())
     thread_id = None
